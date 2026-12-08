@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timezone, timedelta
 import httpx
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from nacl.signing import VerifyKey
 from nacl.exceptions import BadSignatureError
 
@@ -57,9 +57,9 @@ def default_db() -> dict:
             "show_time": True,
             "dropdown_placeholder": "🔽 เลือกแพ็กเกจเว็บไซต์ / บริการที่ต้องการเช่า..."
         },
-        "models": {},     # { "mid": { "custom_name": str, "sell_price": float, "cost_price": float } }
-        "users": {},      # { "uid": float }
-        "rentals": []     # [ { "id": str, "user_id": str, "user_name": str, "model_id": str, "model_name": str, "subdomain": str, "url": str, "admin_user": str, "admin_pass": str, "duration": str, "price": float, "status": "active", "created_at": str } ]
+        "models": {},
+        "users": {},
+        "rentals": []
     }
 
 
@@ -86,7 +86,6 @@ async def load_data(force_refresh: bool = False) -> dict:
             await save_data(base)
             return base
         loaded = json.loads(res)
-        # Merge missing keys safely
         for k, v in base.items():
             if k not in loaded:
                 loaded[k] = v
@@ -202,7 +201,7 @@ def build_storefront(data: dict) -> dict:
     logo_url = app_cfg.get("logo_url", "").strip()
     if logo_url.startswith("http"):
         items.append({
-            "type": 9,  # Section with Logo Thumbnail
+            "type": 9,
             "components": [{"type": 10, "content": header_md}],
             "accessory": {"type": 11, "media": {"url": logo_url}}
         })
@@ -212,7 +211,7 @@ def build_storefront(data: dict) -> dict:
     banner_url = app_cfg.get("banner_url", "").strip()
     if banner_url.startswith("http"):
         items.append({
-            "type": 12,  # Media Gallery Banner inside Container
+            "type": 12,
             "items": [{"media": {"url": banner_url}}]
         })
 
@@ -238,7 +237,6 @@ def build_storefront(data: dict) -> dict:
     return wrap_container(items, color_int=color_int, ephemeral=False)
 
 
-# --- คำสั่ง 1: ปรับแต่งข้อมูลบอท / หน้าร้าน (/bot_appearance) ---
 def build_appearance_panel(data: dict) -> dict:
     cfg = data["appearance"]
     status_time = "เปิดแสดงเวลา ✅" if cfg.get("show_time") else "ปิดแสดงเวลา ❌"
@@ -278,7 +276,6 @@ def build_appearance_panel(data: dict) -> dict:
     return wrap_container(items, color_int=3447003, ephemeral=True)
 
 
-# --- คำสั่ง 2: หมวดหมู่แก้ไข API (/api_settings) ---
 def build_api_panel(data: dict, wallet_str: str = "กดซิงค์หรือเช็คยอดเพื่อดู") -> dict:
     masked_key = f"{data['api_key'][:6]}...{data['api_key'][-4:]}" if len(data.get("api_key", "")) > 10 else ("ตั้งค่าแล้ว" if data.get("api_key") else "ยังไม่ใส่ API Key")
     items = [
@@ -313,7 +310,6 @@ def build_api_panel(data: dict, wallet_str: str = "กดซิงค์หร�
     return wrap_container(items, color_int=15105570, ephemeral=True)
 
 
-# --- คำสั่ง 3: แก้ไขเว็บไซต์ลูกค้า (/manage_websites) ---
 def build_websites_panel(data: dict, api_sites_note: str = "") -> dict:
     rentals = data.get("rentals", [])
     if rentals:
@@ -362,7 +358,6 @@ def build_websites_panel(data: dict, api_sites_note: str = "") -> dict:
     return wrap_container(items, color_int=10181046, ephemeral=True)
 
 
-# --- คำสั่ง 4: สมาชิกในการเช่า (/rental_members) ---
 def build_members_panel(data: dict) -> dict:
     rentals = data.get("rentals", [])
     if rentals:
@@ -371,7 +366,6 @@ def build_members_panel(data: dict) -> dict:
             for r in rentals[-20:]
         ]
         member_text = "\n".join(lines)
-        # Group unique members for dropdown
         seen = {}
         for r in rentals:
             seen[r["user_id"]] = r["user_name"]
@@ -411,7 +405,6 @@ def build_members_panel(data: dict) -> dict:
     return wrap_container(items, color_int=3066993, ephemeral=True)
 
 
-# --- คำสั่ง 5: ข้อมูลบอท & รีเซ็ตวัดปิง (/bot_status) ---
 def build_bot_status_panel(data: dict, api_ping_ms: float, db_ping_ms: float, wallet_info: str, reset_count: int = 0) -> dict:
     items = [
         {
@@ -438,7 +431,6 @@ def build_bot_status_panel(data: dict, api_ping_ms: float, db_ping_ms: float, wa
     return wrap_container(items, color_int=5793266, ephemeral=True)
 
 
-# --- คำสั่ง 6: การแก้ไขสินค้าของ API (/edit_products) ---
 def build_edit_products_panel(data: dict) -> dict:
     models = data.get("models", {})
     if models:
@@ -535,7 +527,7 @@ async def send_dm_receipt(user_id: str, receipt_data: dict) -> bool:
 
 
 # ==========================================
-# 4. Endpoints ลงทะเบียนคำสั่ง & รับ Discord POST
+# 4. Endpoints หน้าเว็บซิงค์คำสั่ง & รับ Discord POST
 # ==========================================
 @app.get("/")
 async def health():
@@ -544,6 +536,44 @@ async def health():
         "service": "X-RECO Full Reseller Suite",
         "upstash_ok": UPSTASH_URL.startswith("http")
     }
+
+
+@app.get("/sync", response_class=HTMLResponse)
+async def sync_panel():
+    return """<!DOCTYPE html>
+<html lang="th"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>X-RECO Command Sync</title>
+<style>
+  body{background:#0d0f14;color:#f1f5f9;font-family:sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px}
+  .card{width:100%;max-width:440px;background:#161922;border:1px solid #2a2f3d;border-radius:16px;padding:24px}
+  h2{color:#ff5722;margin:0 0 12px}
+  button{width:100%;padding:14px;border:none;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;margin-bottom:10px}
+  .btn-sync{background:#22c55e;color:#052e16}
+  .btn-check{background:#3b82f6;color:#fff}
+  .btn-reset{background:#ef4444;color:#fff}
+  pre{background:#090b0f;padding:12px;border-radius:10px;font-size:12px;color:#38bdf8;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow-y:auto}
+</style></head><body><div class="card">
+  <h2>⚡ X-RECO Command Sync</h2>
+  <button class="btn-sync" onclick="run('/register_commands')">🔄 ซิงค์คำสั่งทั้งหมด (7 คำสั่ง)</button>
+  <button class="btn-check" onclick="run('/')">📡 เช็คสถานะเซิร์ฟเวอร์</button>
+  <button class="btn-reset" onclick="run('/reset_commands')">🗑️ ล้างคำสั่งเก่าทั้งหมด (Reset)</button>
+  <pre id="out">กดปุ่มด้านบนเพื่อเริ่มทำงาน...</pre>
+</div><script>
+  async function run(path){
+    const out=document.getElementById('out');
+    out.textContent='⏳ กำลังทำงาน...';
+    try{const r=await fetch(path);const d=await r.json();out.textContent=JSON.stringify(d,null,2);}
+    catch(e){out.textContent='❌ Error: '+e.message;}
+  }
+</script></body></html>"""
+
+
+@app.get("/reset_commands")
+async def reset_commands():
+    url = f"https://discord.com/api/v10/applications/{DISCORD_APP_ID}/commands"
+    headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
+    r = await http_client.put(url, headers=headers, json=[])
+    return {"status": r.status_code, "message": "ล้างคำสั่งเก่าทั้งหมดแล้ว", "discord_response": r.json()}
 
 
 @app.get("/register_commands")
@@ -581,7 +611,6 @@ async def interactions(request: Request):
     body = json.loads(raw_body)
     itype = body.get("type")
 
-    # 1. Discord PING
     if itype == 1:
         return JSONResponse({"type": 1})
 
@@ -591,7 +620,6 @@ async def interactions(request: Request):
     perms = int(body.get("member", {}).get("permissions", "0"))
     is_admin = (user_id in ADMIN_IDS) or ((perms & 0x8) == 0x8)
 
-    # 2. Slash Commands
     if itype == 2:
         cmd = body["data"]["name"]
         data = await load_data()
@@ -615,7 +643,6 @@ async def interactions(request: Request):
         if cmd == "manage_websites":
             api_note = ""
             if data.get("api_key"):
-                # ลองดึงรายการเว็บจาก API เผื่อมี endpoint /sites หรือ /websites
                 res = await api_request(data, "GET", "/sites")
                 if isinstance(res, list) or (isinstance(res, dict) and ("sites" in res or "data" in res)):
                     raw_sites = res if isinstance(res, list) else res.get("sites") or res.get("data") or []
@@ -642,12 +669,10 @@ async def interactions(request: Request):
         if cmd == "edit_products":
             return JSONResponse({"type": 4, "data": build_edit_products_panel(data)})
 
-    # 3. Button & Dropdown Interactions
     if itype == 3:
         cid = body["data"]["custom_id"]
         data = await load_data(force_refresh=(cid == "store:refresh"))
 
-        # --- ปุ่มหน้าร้าน ---
         if cid == "store:check_balance":
             bal = get_user_balance(data, user_id)
             return JSONResponse({
@@ -684,7 +709,6 @@ async def interactions(request: Request):
                 }
             })
 
-        # --- คำสั่ง 1: Dropdown ปรับแต่งหน้าตาบอท ---
         if cid == "cfg:select_field":
             if not is_admin:
                 return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
@@ -714,7 +738,6 @@ async def interactions(request: Request):
                 }
             })
 
-        # --- คำสั่ง 2: Dropdown จัดการ API ---
         if cid == "api:select_action":
             if not is_admin:
                 return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
@@ -791,7 +814,6 @@ async def interactions(request: Request):
                     }
                 })
 
-        # --- คำสั่ง 3: Dropdown จัดการเว็บไซต์ ---
         if cid == "site:select_domain":
             if not is_admin:
                 return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
@@ -810,7 +832,6 @@ async def interactions(request: Request):
                 }
             })
 
-        # --- คำสั่ง 4: Dropdown ดูข้อมูลสมาชิก ---
         if cid == "member:inspect":
             if not is_admin:
                 return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
@@ -831,7 +852,6 @@ async def interactions(request: Request):
                 }
             })
 
-        # --- คำสั่ง 5: ปุ่มรีเซ็ตข้อมูลบอท & วัดปิง ---
         if cid.startswith("status:ping:"):
             if not is_admin:
                 return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
@@ -848,7 +868,6 @@ async def interactions(request: Request):
             api_ms = (time.perf_counter() - t1) * 1000
             return JSONResponse({"type": 7, "data": build_bot_status_panel(data, api_ms, db_ms, wallet_info, count)})
 
-        # --- คำสั่ง 6: แก้ไขสินค้า API ---
         if cid == "prod:sync_now":
             if not is_admin:
                 return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
@@ -886,20 +905,17 @@ async def interactions(request: Request):
                 }
             })
 
-    # 4. Modal Submits
     if itype == 5:
         mcid = body["data"]["custom_id"]
         fields = {row["components"][0]["custom_id"]: row["components"][0]["value"].strip() for row in body["data"]["components"]}
         data = await load_data()
 
-        # บันทึกหน้าตาบอท
         if mcid.startswith("modal:cfg:"):
             field = mcid.split(":")[2]
             data["appearance"][field] = fields.get("val", "")
             await save_data(data)
             return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ อัปเดตการตั้งค่า `{field}` เรียบร้อยแล้ว! (กดปุ่ม **🔄 รีเฟรช** ที่หน้าร้านเพื่อดูผลทันที)"}})
 
-        # บันทึก API Key & URL
         if mcid == "modal:api:edit":
             new_url = fields["api_url"].rstrip("/")
             new_key = fields["api_key"]
@@ -938,7 +954,6 @@ async def interactions(request: Request):
             await save_data(data)
             return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ ปรับยอดเงิน <@{fields['target_id']}> จำนวน `{amt:+,.2f}` บาท | คงเหลือ **{new_bal:,.2f} บาท**"}})
 
-        # จัดการเว็บไซต์ลูกค้า
         if mcid == "modal:site:manage":
             dom = fields["domain"].lower()
             act = fields["action"].lower()
@@ -963,7 +978,6 @@ async def interactions(request: Request):
 
             return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"🌐 ผลลัพธ์จัดการเว็บ `{dom}` (`{act}`):\n```json\n{json.dumps(res, ensure_ascii=False, indent=2)}\n```"}})
 
-        # บันทึกแก้ไขสินค้า API
         if mcid.startswith("modal:prod:edit:"):
             mid = mcid.split(":")[3]
             try:
@@ -975,7 +989,6 @@ async def interactions(request: Request):
             await save_data(data)
             return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ แก้ไขสินค้า #{mid} เรียบร้อย:\n• ชื่อ: **{fields['new_name']}**\n• ราคาขายหน้าร้าน: **{price_val:,.2f} บาท**"}})
 
-        # ลูกค้ากดซื้อเช่าเว็บ
         if mcid.startswith("modal:buy:"):
             mid = mcid.split(":")[2]
             prod = data["models"].get(mid)
@@ -1012,7 +1025,6 @@ async def interactions(request: Request):
             full_url = site_url if site_url.startswith("http") else f"https://{site_url}"
             remain = get_user_balance(data, user_id)
 
-            # บันทึกประวัติการเช่าลงฐานข้อมูลเพื่อดูใน /rental_members และ /manage_websites
             data["rentals"].append({
                 "id": f"R{int(time.time())}",
                 "user_id": user_id,
