@@ -1,7 +1,10 @@
 # language: Python, file: api/index.py, runtime: Python 3.11+ (Vercel Serverless)
 import os
+import re
 import json
 import time
+import asyncio
+from urllib.parse import urlparse, quote
 from datetime import datetime, timezone, timedelta
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -28,7 +31,13 @@ IS_COMPONENTS_V2 = 32768
 EPHEMERAL = 64
 BKK_TZ = timezone(timedelta(hours=7))
 
-http_client = httpx.AsyncClient(timeout=8.0)
+http_client = httpx.AsyncClient(
+    timeout=12.0,
+    follow_redirects=True,
+    headers={
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    }
+)
 _DB_CACHE = None
 
 
@@ -36,30 +45,38 @@ def now_bkk() -> str:
     return datetime.now(BKK_TZ).strftime("%d/%m/%Y %H:%M:%S")
 
 
-def parse_hex_color(hex_str: str, default: int = 16729344) -> int:
-    try:
-        cleaned = hex_str.strip().lstrip("#")
-        return int(cleaned, 16)
-    except Exception:
-        return default
-
-
 def default_db() -> dict:
     return {
-        "api_url": "https://x-reco.xyz/v2/reseller",
-        "api_key": "",
-        "appearance": {
-            "title": "X-RECO AUTO STORE",
-            "description": "ระบบเช่าเว็บไซต์และบริการอัตโนมัติ 24 ชม. เปิดใช้งานทันทีหลังชำระเงิน",
-            "color": "#FF4500",
-            "banner_url": "",
-            "logo_url": "",
-            "show_time": True,
-            "dropdown_placeholder": "🔽 เลือกแพ็กเกจเว็บไซต์ / บริการที่ต้องการเช่า..."
-        },
-        "models": {},
-        "users": {},
-        "rentals": []
+        "strict_mode": False,  # False = ปิด (รับทุกลิงก์), True = เปิด (รับเฉพาะลิงก์ที่กำหนด)
+        "allowed_domains": [
+            "linkvertise.com",
+            "link-target.net",
+            "link-hub.net",
+            "direct-link.net",
+            "loot-link.com",
+            "loot-links.com",
+            "lootdest.org",
+            "lootdest.com",
+            "work.ink",
+            "workink.net",
+            "keyrblx.com",
+            "platoboost.com",
+            "gateway.platoboost.com",
+            "auth.platoboost.com",
+            "rekonise.com",
+            "sub2unlock.com",
+            "sub2unlock.net",
+            "boost.ink",
+            "mboost.me",
+            "flux.li",
+            "mobile.codex.lol",
+            "auth.platorelay.com"
+        ],
+        "auto_channel_id": "",
+        "stats": {
+            "total_bypassed": 0,
+            "success_count": 0
+        }
     }
 
 
@@ -78,7 +95,7 @@ async def load_data(force_refresh: bool = False) -> dict:
 
     try:
         r = await http_client.get(
-            f"{UPSTASH_URL}/get/xreco_store_v2",
+            f"{UPSTASH_URL}/get/xreco_bypass_db",
             headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}
         )
         res = r.json().get("result")
@@ -89,9 +106,6 @@ async def load_data(force_refresh: bool = False) -> dict:
         for k, v in base.items():
             if k not in loaded:
                 loaded[k] = v
-        for k, v in base["appearance"].items():
-            if k not in loaded["appearance"]:
-                loaded["appearance"][k] = v
         _DB_CACHE = loaded
         return _DB_CACHE
     except Exception:
@@ -105,7 +119,7 @@ async def save_data(data: dict):
         return
     try:
         await http_client.post(
-            f"{UPSTASH_URL}/set/xreco_store_v2",
+            f"{UPSTASH_URL}/set/xreco_bypass_db",
             headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
             content=json.dumps(data, ensure_ascii=False)
         )
@@ -113,43 +127,136 @@ async def save_data(data: dict):
         pass
 
 
-def get_user_balance(data: dict, user_id: str) -> float:
-    return float(data["users"].get(str(user_id), 0.0))
-
-
-def update_user_balance(data: dict, user_id: str, delta: float) -> float:
-    uid = str(user_id)
-    new_bal = round(float(data["users"].get(uid, 0.0)) + delta, 2)
-    data["users"][uid] = new_bal
-    return new_bal
-
-
 # ==========================================
-# 2. ตัวเชื่อมต่อ API (รองรับการเปลี่ยน URL API + API Key)
+# 2. เอนจินบายพาสอัปเกรด (Multi-Node Fallback + Redirect Unwrapper)
 # ==========================================
-async def api_request(data: dict, method: str, endpoint: str, form_data=None, json_body=None, override_key: str = None, override_url: str = None) -> dict:
-    base_url = (override_url or data.get("api_url") or "https://x-reco.xyz/v2/reseller").rstrip("/")
-    api_key = override_key if override_key is not None else data.get("api_key", "")
-    headers = {"X-Api-Key": api_key}
+def extract_url(text: str) -> str:
+    match = re.search(r"https?://[^\s<>\"']+", text.strip())
+    return match.group(0) if match else ""
 
+
+def is_url_allowed(url: str, data: dict) -> tuple[bool, str]:
+    if not data.get("strict_mode", False):
+        return True, "โหมดอิสระ (รองรับทุกลิงก์)"
     try:
-        if method == "GET":
-            r = await http_client.get(f"{base_url}{endpoint}", headers=headers)
-        elif json_body is not None:
-            headers["Content-Type"] = "application/json"
-            r = await http_client.post(f"{base_url}{endpoint}", headers=headers, json=json_body)
-        else:
-            r = await http_client.post(f"{base_url}{endpoint}", headers=headers, data=form_data)
+        host = urlparse(url).netloc.lower().lstrip("www.")
+        allowed = [d.lower().lstrip("www.") for d in data.get("allowed_domains", [])]
+        for dom in allowed:
+            if host == dom or host.endswith("." + dom):
+                return True, dom
+        return False, host
+    except Exception:
+        return False, "invalid_url"
+
+
+async def resolve_redirects(url: str) -> str:
+    """แกะลิงก์ครอบชั้นแรก (เช่น delta/codex redirect) เพื่อดึงปลายทางจริง"""
+    try:
+        r = await http_client.head(url, timeout=4.0)
+        final_u = str(r.url)
+        if final_u.startswith("http"):
+            return final_u
+    except Exception:
+        pass
+    return url
+
+
+async def run_bypass_engine(raw_url: str) -> dict:
+    """ยิงบายพาสผ่านหลาย Node อัตโนมัติ รองรับ Linkvertise, Loot-Labs, Work.ink, Platoboost, Codex, Delta, Fluxus"""
+    t0 = time.perf_counter()
+    target_url = await resolve_redirects(raw_url)
+    encoded = quote(target_url, safe="")
+
+    # รายชื่อเอนจินบายพาสเรียงตามความเสถียรและอัตราผ่านสูง
+    endpoints = [
+        ("Solaris-V2", f"https://api.solar-x.top/api/v3/bypass?url={encoded}"),
+        ("BypassVip-Core", f"https://api.bypass.vip/bypass?url={encoded}"),
+        ("Delorean-Node", f"https://api.delorean.lol/v2/bypass?url={encoded}"),
+        ("Zorara-Engine", f"https://api.zorara.online/api/bypass?url={encoded}"),
+        ("Ace-Bypass", f"https://ace-bypass.com/api/bypass?url={encoded}")
+    ]
+
+    last_err = "ไม่สามารถดึงคีย์จากเซิร์ฟเวอร์ปลายทางได้"
+
+    for node_name, api_endpoint in endpoints:
         try:
-            return r.json()
-        except Exception:
-            return {"status_code": r.status_code, "raw": r.text[:400]}
-    except Exception as e:
-        return {"error": f"เชื่อมต่อ API ไม่สำเร็จ: {str(e)}"}
+            r = await http_client.get(api_endpoint, timeout=7.5)
+            if r.status_code != 200:
+                continue
+            js = r.json()
+
+            # ดึงค่าผลลัพธ์รองรับหลายโครงสร้าง JSON ของ API บายพาส
+            result_val = (
+                js.get("result")
+                or js.get("key")
+                or js.get("destination")
+                or js.get("bypassed")
+                or (js.get("data", {}).get("result") if isinstance(js.get("data"), dict) else None)
+                or (js.get("data", {}).get("key") if isinstance(js.get("data"), dict) else None)
+            )
+
+            if result_val and isinstance(result_val, str) and len(result_val.strip()) > 2:
+                # ถ้าผลลัพธ์ที่ได้ยังเป็นลิงก์สเต็ปที่ 2 (เช่น Platoboost/Keyrblx 2 ชั้น) ให้ลองบายพาสซ้ำอีก 1 รอบ
+                clean_res = result_val.strip()
+                if clean_res.startswith("http") and clean_res != target_url and any(
+                    k in clean_res for k in ["platoboost", "keyrblx", "work.ink", "loot", "linkvertise", "flux.li"]
+                ):
+                    try:
+                        r2 = await http_client.get(f"https://api.bypass.vip/bypass?url={quote(clean_res, safe='')}", timeout=5.0)
+                        if r2.status_code == 200:
+                            js2 = r2.json()
+                            res2 = js2.get("result") or js2.get("key") or js2.get("destination")
+                            if res2 and isinstance(res2, str) and len(res2.strip()) > 2:
+                                clean_res = res2.strip()
+                    except Exception:
+                        pass
+
+                elapsed = round(time.perf_counter() - t0, 2)
+                return {
+                    "success": True,
+                    "result": clean_res,
+                    "node": node_name,
+                    "elapsed": elapsed,
+                    "resolved_url": target_url
+                }
+
+            if js.get("message") or js.get("error"):
+                last_err = str(js.get("message") or js.get("error"))
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    return {
+        "success": False,
+        "error": last_err,
+        "elapsed": elapsed
+    }
 
 
 # ==========================================
-# 3. ตัวสร้าง UI Components V2 (ปุ่มทั้งหมดอยู่ใน Container 100%)
+# 3. Discord REST Helpers (สำหรับส่ง/ลบ/แก้ข้อความ Auto Bypass)
+# ==========================================
+async def discord_api(method: str, path: str, json_body: dict = None) -> dict:
+    url = f"https://discord.com/api/v10{path}"
+    headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
+    try:
+        if method == "POST":
+            r = await http_client.post(url, headers=headers, json=json_body)
+        elif method == "PATCH":
+            r = await http_client.patch(url, headers=headers, json=json_body)
+        elif method == "DELETE":
+            r = await http_client.delete(url, headers=headers)
+            return {"status": r.status_code}
+        else:
+            r = await http_client.get(url, headers=headers)
+        return r.json() if r.text else {"status": r.status_code}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+# ==========================================
+# 4. โครงสร้าง UI Components V2 (ปุ่มทั้งหมดอยู่ใน Container 100%)
 # ==========================================
 def wrap_container(items: list, color_int: int = 16729344, ephemeral: bool = False) -> dict:
     flags = IS_COMPONENTS_V2 | EPHEMERAL if ephemeral else IS_COMPONENTS_V2
@@ -165,259 +272,146 @@ def wrap_container(items: list, color_int: int = 16729344, ephemeral: bool = Fal
     }
 
 
-def build_storefront(data: dict) -> dict:
-    app_cfg = data["appearance"]
-    models = data.get("models", {})
-    color_int = parse_hex_color(app_cfg.get("color", "#FF4500"))
+def build_bypass_panel(data: dict) -> dict:
+    strict = data.get("strict_mode", False)
+    mode_text = "🔒 **เฉพาะลิงก์ที่กำหนดเท่านั้น** (เปิดโหมดกรอง)" if strict else "🌐 **รองรับทุกลิงก์อัตโนมัติ** (ปิดโหมดกรอง)"
+    domains_preview = ", ".join(data.get("allowed_domains", [])[:8])
+    if len(data.get("allowed_domains", [])) > 8:
+        domains_preview += f" *(+{len(data['allowed_domains']) - 8} เว็บ)*"
 
-    if models:
-        lines = [f"🔹 **{info['custom_name']}** — `{info['sell_price']:,.2f} บาท`" for info in models.values()]
-        catalog = "\n".join(lines)
-        options = [
-            {
-                "label": info["custom_name"][:80],
-                "value": str(mid),
-                "description": f"ราคา {info['sell_price']:,.2f} บาท | รหัสบริการ #{mid}",
-                "emoji": {"name": "🛒"}
-            }
-            for mid, info in list(models.items())[:25]
-        ]
-    else:
-        catalog = "*ยังไม่มีรายการบริการในระบบ (แอดมินใช้คำสั่ง `/api_settings` เพื่อซิงค์สินค้า)*"
-        options = [{"label": "ยังไม่มีสินค้าในระบบ", "value": "none"}]
-
-    time_footer = f"\n🕒 *อัปเดตล่าสุด: {now_bkk()} น.*" if app_cfg.get("show_time", True) else ""
-    header_md = (
-        f"## 🏪 {app_cfg.get('title', 'X-RECO AUTO STORE')}\n"
-        f"{app_cfg.get('description', '')}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"**📦 รายการบริการที่เปิดให้เช่า:**\n"
-        f"{catalog}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"เลือกบริการจากเมนูด้านล่างเพื่อกรอกชื่อเว็บและรหัสผ่านแอดมิน{time_footer}"
-    )
-
-    items = []
-    logo_url = app_cfg.get("logo_url", "").strip()
-    if logo_url.startswith("http"):
-        items.append({
-            "type": 9,
-            "components": [{"type": 10, "content": header_md}],
-            "accessory": {"type": 11, "media": {"url": logo_url}}
-        })
-    else:
-        items.append({"type": 10, "content": header_md})
-
-    banner_url = app_cfg.get("banner_url", "").strip()
-    if banner_url.startswith("http"):
-        items.append({
-            "type": 12,
-            "items": [{"media": {"url": banner_url}}]
-        })
-
-    items.append({"type": 14, "spacing": 1})
-    items.append({
-        "type": 1,
-        "components": [{
-            "type": 3,
-            "custom_id": "store:select_product",
-            "placeholder": app_cfg.get("dropdown_placeholder", "🔽 เลือกแพ็กเกจเว็บไซต์...")[:100],
-            "options": options
-        }]
-    })
-    items.append({
-        "type": 1,
-        "components": [
-            {"type": 2, "style": 2, "label": "💳 เช็คยอดเงิน", "custom_id": "store:check_balance"},
-            {"type": 2, "style": 2, "label": "🌐 เว็บของฉัน", "custom_id": "store:my_sites"},
-            {"type": 2, "style": 1, "label": "🔄 รีเฟรช", "custom_id": "store:refresh"}
-        ]
-    })
-
-    return wrap_container(items, color_int=color_int, ephemeral=False)
-
-
-def build_appearance_panel(data: dict) -> dict:
-    cfg = data["appearance"]
-    status_time = "เปิดแสดงเวลา ✅" if cfg.get("show_time") else "ปิดแสดงเวลา ❌"
     items = [
         {
             "type": 10,
             "content": (
-                f"## 🎨 ตั้งค่าหน้าตาบอท & หน้าร้าน (`/bot_appearance`)\n"
-                f"• **หัวข้อ (Title):** `{cfg.get('title')}`\n"
-                f"• **คำอธิบาย:** `{cfg.get('description')[:60]}`\n"
-                f"• **สีกรอบ (Hex):** `{cfg.get('color')}`\n"
-                f"• **โลโก้ (Logo):** `{cfg.get('logo_url') or 'ยังไม่ตั้งค่า'}`\n"
-                f"• **แบนเนอร์ (Banner):** `{cfg.get('banner_url') or 'ยังไม่ตั้งค่า'}`\n"
-                f"• **สถานะเวลา:** `{status_time}`\n"
-                f"• **ชื่อช่องดรอปดาวน์:** `{cfg.get('dropdown_placeholder')}`"
+                f"## ⚡ แผงระบบบายพาสคีย์อัตโนมัติ (KEY BYPASS PRO)\n"
+                f"ข้ามโฆษณาและดึงคีย์ตัวรัน (Delta / Codex / Arceus X / Fluxus ฯลฯ) อัตโนมัติ\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• **โหมดการทำงาน:** {mode_text}\n"
+                f"• **ลิงก์ที่รองรับหลัก:** `{domains_preview}`\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"กดปุ่ม **🚀 เริ่มบายพาสคีย์** ด้านล่าง แล้ววางลิงก์ที่ต้องการข้ามได้เลย"
             )
         },
         {"type": 14, "spacing": 1},
         {
             "type": 1,
-            "components": [{
-                "type": 3,
-                "custom_id": "cfg:select_field",
-                "placeholder": "🔽 เลือกส่วนที่ต้องการแก้ไข...",
-                "options": [
-                    {"label": "✏️ แก้ไขหัวข้อ (Title)", "value": "title", "description": "เปลี่ยนชื่อหัวข้อด้านบนสุดของร้าน"},
-                    {"label": "📝 แก้ไขคำอธิบาย (Description)", "value": "description", "description": "เปลี่ยนข้อความรายละเอียดใต้หัวข้อ"},
-                    {"label": "🎨 แก้ไขสีกรอบ (Accent Color)", "value": "color", "description": "ใส่รหัสสี Hex เช่น #FF4500 หรือ #00FF88"},
-                    {"label": "🖼️ แก้ไขรูปแบนเนอร์ (Banner URL)", "value": "banner_url", "description": "ใส่ลิงก์รูปภาพแบนเนอร์ใหญ่ด้านล่าง"},
-                    {"label": "🛡️ แก้ไขรูปโลโก้ (Logo URL)", "value": "logo_url", "description": "ใส่ลิงก์รูปโลโก้มุมขวาบน"},
-                    {"label": "🕒 เปิด / ปิด การแสดงเวลา", "value": "toggle_time", "description": "สลับเปิดหรือปิดตัวบอกเวลาอัปเดตล่าสุด"},
-                    {"label": "🔽 เปลี่ยนชื่อช่องดรอปดาวน์", "value": "dropdown_placeholder", "description": "เปลี่ยนข้อความในช่องเลือกสินค้า"}
-                ]
-            }]
+            "components": [
+                {"type": 2, "style": 3, "label": "🚀 เริ่มบายพาสคีย์", "custom_id": "bypass:open_modal"},
+                {"type": 2, "style": 2, "label": "📋 ดูลิงก์ที่รองรับทั้งหมด", "custom_id": "bypass:view_domains"}
+            ]
+        }
+    ]
+    return wrap_container(items, color_int=16729344, ephemeral=False)
+
+
+def build_supported_links_panel(data: dict) -> dict:
+    strict = data.get("strict_mode", False)
+    status_badge = "🟢 เปิดใช้งาน (รับเฉพาะลิงก์ที่กำหนดเท่านั้น)" if strict else "🔴 ปิดใช้งาน (บายพาสได้ทั้งลิงก์ที่กำหนดและทุกลิงก์ทั่วไป)"
+    toggle_label = "🔴 ปิดโหมดกรอง (ให้รับได้ทุกลิงก์)" if strict else "🟢 เปิดโหมดกรอง (รับเฉพาะลิงก์ที่กำหนด)"
+    toggle_style = 4 if strict else 3
+
+    dom_list = data.get("allowed_domains", [])
+    formatted_doms = "\n".join([f"• `{d}`" for d in dom_list[:25]]) if dom_list else "*ยังไม่มีรายการโดเมน*"
+
+    items = [
+        {
+            "type": 10,
+            "content": (
+                f"## 🔗 จัดการลิงก์ที่รองรับการบายพาส (`/supported_links`)\n"
+                f"**สถานะโหมดจำกัดลิงก์:** {status_badge}\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"**รายการโดเมนที่กำหนดไว้ ({len(dom_list)} เว็บ):**\n"
+                f"{formatted_doms}\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"กดปุ่มด้านล่างเพื่อ **เปิด/ปิด โหมดจำกัดลิงก์** หรือ **เพิ่ม/ลบ โดเมนที่รองรับ**"
+            )
+        },
+        {"type": 14, "spacing": 1},
+        {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": toggle_style, "label": toggle_label, "custom_id": "links:toggle_strict"},
+                {"type": 2, "style": 1, "label": "➕ เพิ่มลิงก์ที่รองรับ", "custom_id": "links:add_modal"},
+                {"type": 2, "style": 2, "label": "🗑️ ลบลิงก์ออก", "custom_id": "links:remove_modal"}
+            ]
         }
     ]
     return wrap_container(items, color_int=3447003, ephemeral=True)
 
 
-def build_api_panel(data: dict, wallet_str: str = "กดซิงค์หรือเช็คยอดเพื่อดู") -> dict:
-    masked_key = f"{data['api_key'][:6]}...{data['api_key'][-4:]}" if len(data.get("api_key", "")) > 10 else ("ตั้งค่าแล้ว" if data.get("api_key") else "ยังไม่ใส่ API Key")
+def build_autobypass_guide_panel(channel_id: str, data: dict) -> dict:
+    strict = data.get("strict_mode", False)
+    rule_line = (
+        "⚠️ **โหมดกรองเปิดอยู่:** รองรับเฉพาะลิงก์ที่แอดมินกำหนดไว้เท่านั้น"
+        if strict else
+        "✅ **โหมดอิสระ:** วางลิงก์อะไรก็ได้ ระบบจะจัดการบายพาสให้ทั้งหมด"
+    )
     items = [
         {
             "type": 10,
             "content": (
-                f"## 🔌 หมวดหมู่จัดการ API (`/api_settings`)\n"
-                f"• **URL API:** `{data.get('api_url')}`\n"
-                f"• **API Key:** `{masked_key}`\n"
-                f"• **กระเป๋าตัวแทน:** `{wallet_str}`\n"
+                f"## 🤖 ห้องออโต้บายพาสคีย์อัตโนมัติ (AUTO BYPASS)\n"
+                f"ห้องนี้ถูกตั้งค่าเป็นช่องรับลิงก์บายพาสอัตโนมัติแล้ว (<#{channel_id}>)\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"เลือกเมนูจากดรอปดาวน์ด้านล่างเพื่อตั้งค่า API หรือเรียกใช้คำสั่ง API"
+                f"**📖 วิธีการใช้งาน:**\n"
+                f"1. คัดลอกลิงก์รับคีย์จากตัวรันของคุณ (เช่น Linkvertise, Loot-Labs, Work.ink, Platoboost)\n"
+                f"2. **ส่งลิงก์ลงในห้องนี้ได้เลยทันที** (ไม่ต้องพิมพ์คำสั่ง)\n"
+                f"3. บอทจะลบข้อความลิงก์ของคุณ แสดงสถานะกำลังบายพาส และส่งคีย์พร้อมปุ่มคัดลอกให้ทั้งในคอมและมือถือ\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"{rule_line}"
             )
         },
         {"type": 14, "spacing": 1},
         {
             "type": 1,
-            "components": [{
-                "type": 3,
-                "custom_id": "api:select_action",
-                "placeholder": "🔽 เลือกคำสั่งจัดการ API...",
-                "options": [
-                    {"label": "🔑 แก้ไข API Key & URL API", "value": "edit_api", "description": "ใส่ X-Api-Key พร้อม URL ปลายทางของระบบเช่า"},
-                    {"label": "🔄 ดึง/ซิงค์รายการโมเดลทั้งหมดจาก API", "value": "sync_models", "description": "เรียก GET /models เพื่อดึงสินค้าล่าสุดเข้าร้าน"},
-                    {"label": "💸 ย้ายเงินกระเป๋าตัวแทน (Wallet In/Out)", "value": "wallet_transfer", "description": "เรียก POST /wallet ย้ายเงินเข้า-ออกกระเป๋าตัวแทน"},
-                    {"label": "🎟️ สร้างคีย์ไปขายต่อ (Generate Keys)", "value": "create_keys", "description": "เรียก POST /keys สร้างคีย์ตาม model_id และจำนวน"},
-                    {"label": "💰 เติมเครดิตให้ลูกค้าในร้าน", "value": "add_user_bal", "description": "เพิ่มหรือลดยอดเงินในกระเป๋าของลูกค้า Discord"}
-                ]
-            }]
+            "components": [
+                {"type": 2, "style": 3, "label": "⚡ หรือกดปุ่มวางลิงก์ตรงนี้", "custom_id": "bypass:open_modal"}
+            ]
         }
     ]
-    return wrap_container(items, color_int=15105570, ephemeral=True)
+    return wrap_container(items, color_int=5793266, ephemeral=False)
 
 
-def build_websites_panel(data: dict, api_sites_note: str = "") -> dict:
-    rentals = data.get("rentals", [])
-    if rentals:
-        lines = [
-            f"🌐 **{r['subdomain']}** (`{r['model_name']}`) — ผู้เช่า: <@{r['user_id']}> | สถานะ: `{r.get('status', 'active')}`"
-            for r in rentals[-15:]
-        ]
-        list_text = "\n".join(lines)
-        options = [
-            {
-                "label": f"{r['subdomain']} ({r['model_name'][:40]})",
-                "value": r["subdomain"],
-                "description": f"ผู้เช่า: {r['user_name'][:30]} | สถานะ: {r.get('status', 'active')}"
-            }
-            for r in rentals[-25:]
-        ]
-    else:
-        list_text = "*ยังไม่มีรายการเว็บไซต์ที่เช่าผ่านระบบ*"
-        options = [{"label": "จัดการเว็บด้วยตนเอง (กรอก Subdomain เอง)", "value": "manual"}]
-
-    if options[0]["value"] != "manual":
-        options.append({"label": "⌨️ พิมพ์ชื่อ Subdomain อื่นด้วยตนเอง", "value": "manual", "description": "จัดการเว็บที่ไม่ได้อยู่ในรายการด้านบน"})
-
+def build_result_card(user_mention: str, result_text: str, node_name: str, elapsed: float, is_ephemeral: bool = True) -> dict:
     items = [
         {
             "type": 10,
             "content": (
-                f"## 🌐 จัดการเว็บไซต์ทั้งหมดของลูกค้า (`/manage_websites`)\n"
-                f"{api_sites_note}"
-                f"{list_text}\n"
+                f"## ✅ บายพาสคีย์สำเร็จ! ({elapsed} วินาที)\n"
+                f"👤 **ผู้ทำรายการ:** {user_mention} | ⚙️ **Node:** `{node_name}`\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"เลือกเว็บไซต์จากดรอปดาวน์เพื่อ **ต่ออายุ (renew) / เปลี่ยนรหัสแอดมิน (site) / ระงับเว็บ (pause)**"
+                f"📋 **ผลลัพธ์ / คีย์ของคุณ (แตะค้างหรือกดปุ่มมุมขวาเพื่อคัดลอกได้ทั้งคอมและมือถือ):**\n"
+                f"```\n{result_text}\n```"
             )
         },
         {"type": 14, "spacing": 1},
         {
             "type": 1,
-            "components": [{
-                "type": 3,
-                "custom_id": "site:select_domain",
-                "placeholder": "🔽 เลือกเว็บไซต์ที่ต้องการแก้ไขหรือจัดการ...",
-                "options": options
-            }]
+            "components": [
+                {"type": 2, "style": 1, "label": "🔄 บายพาสลิงก์อื่นต่อ", "custom_id": "bypass:open_modal"}
+            ]
         }
     ]
-    return wrap_container(items, color_int=10181046, ephemeral=True)
+    return wrap_container(items, color_int=5763719, ephemeral=is_ephemeral)
 
 
-def build_members_panel(data: dict) -> dict:
-    rentals = data.get("rentals", [])
-    if rentals:
-        lines = [
-            f"👤 <@{r['user_id']}> (`{r['user_name']}`) $\rightarrow$ เช่า **{r['model_name']}** (`{r['subdomain']}`) | `{r['duration']}` | `{r['price']:,.2f}฿`"
-            for r in rentals[-20:]
-        ]
-        member_text = "\n".join(lines)
-        seen = {}
-        for r in rentals:
-            seen[r["user_id"]] = r["user_name"]
-        options = [
-            {
-                "label": f"{uname[:50]} (ID: {uid})",
-                "value": uid,
-                "description": f"ยอดเงินคงเหลือ: {get_user_balance(data, uid):,.2f} บาท"
-            }
-            for uid, uname in list(seen.items())[:25]
-        ]
-    else:
-        member_text = "*ยังไม่มีสมาชิกเช่าบริการในขณะนี้*"
-        options = [{"label": "ยังไม่มีข้อมูลสมาชิก", "value": "none"}]
+def build_bot_status_panel(data: dict, db_ping_ms: float, api_ping_ms: float, reset_count: int = 0) -> dict:
+    strict = "เปิด (เฉพาะลิงก์ที่กำหนด)" if data.get("strict_mode") else "ปิด (รับทุกลิงก์)"
+    auto_ch = f"<#{data['auto_channel_id']}>" if data.get("auto_channel_id") else "ยังไม่ตั้งค่า"
+    stats = data.get("stats", {})
 
     items = [
         {
             "type": 10,
             "content": (
-                f"## 👥 รายชื่อสมาชิกในการเช่า (`/rental_members`)\n"
-                f"รวมรายการเช่าทั้งหมด **{len(rentals)}** รายการ:\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"{member_text}"
-            )
-        },
-        {"type": 14, "spacing": 1},
-        {
-            "type": 1,
-            "components": [{
-                "type": 3,
-                "custom_id": "member:inspect",
-                "placeholder": "🔽 เลือกสมาชิกเพื่อดูประวัติเช่าทั้งหมดและรหัสเว็บ...",
-                "options": options
-            }]
-        }
-    ]
-    return wrap_container(items, color_int=3066993, ephemeral=True)
-
-
-def build_bot_status_panel(data: dict, api_ping_ms: float, db_ping_ms: float, wallet_info: str, reset_count: int = 0) -> dict:
-    items = [
-        {
-            "type": 10,
-            "content": (
-                f"## 📡 ข้อมูลบอท & สถานะระบบ (`/bot_status`)\n"
-                f"• **สถานะการทำงาน:** `ONLINE (Serverless HTTP Endpoint)`\n"
-                f"• **ปิงเชื่อมต่อ API ภายนอก:** `{api_ping_ms:.1f} ms`\n"
-                f"• **ปิงฐานข้อมูล (Upstash Redis):** `{db_ping_ms:.1f} ms`\n"
-                f"• **จำนวนโมเดลในร้าน:** `{len(data.get('models', {}))} รายการ`\n"
-                f"• **ยอดการเช่าทั้งหมด:** `{len(data.get('rentals', []))} เว็บ`\n"
-                f"• **กระเป๋าตัวแทน API:** `{wallet_info}`\n"
-                f"• **รอบรีเฟรชข้อมูล:** `#{reset_count}` | **เวลา:** `{now_bkk()}`"
+                f"## 📡 ข้อมูลบอท & สถานะระบบบายพาส (`/bot_status`)\n"
+                f"• **สถานะการทำงาน:** `ONLINE (Serverless HTTP + Auto-Bypass)`\n"
+                f"• **ปิงเอนจินบายพาส:** `{api_ping_ms:.1f} ms`\n"
+                f"• **ปิงฐานข้อมูล (Upstash):** `{db_ping_ms:.1f} ms`\n"
+                f"• **โหมดกรองลิงก์:** `{strict}` ({len(data.get('allowed_domains', []))} โดเมน)\n"
+                f"• **ห้องออโต้บายพาส:** {auto_ch}\n"
+                f"• **บายพาสสำเร็จสะสม:** `{stats.get('success_count', 0)} / {stats.get('total_bypassed', 0)} ครั้ง`\n"
+                f"• **รอบรีเฟรช:** `#{reset_count}` | **เวลา:** `{now_bkk()}`"
             )
         },
         {"type": 14, "spacing": 1},
@@ -431,109 +425,14 @@ def build_bot_status_panel(data: dict, api_ping_ms: float, db_ping_ms: float, wa
     return wrap_container(items, color_int=5793266, ephemeral=True)
 
 
-def build_edit_products_panel(data: dict) -> dict:
-    models = data.get("models", {})
-    if models:
-        lines = [
-            f"📦 **[#{mid}] {info['custom_name']}** — ราคาขาย: `{info['sell_price']:,.2f}฿` *(ทุน API: {info['cost_price']:,.2f}฿)*"
-            for mid, info in models.items()
-        ]
-        prod_text = "\n".join(lines)
-        options = [
-            {
-                "label": f"[#{mid}] {info['custom_name'][:65]}",
-                "value": str(mid),
-                "description": f"ขาย: {info['sell_price']:,.2f}฿ | ทุน: {info['cost_price']:,.2f}฿"
-            }
-            for mid, info in list(models.items())[:25]
-        ]
-    else:
-        prod_text = "*ยังไม่มีสินค้าในระบบ กดปุ่มซิงค์สินค้าจาก API ด้านล่างได้เลย*"
-        options = [{"label": "ยังไม่มีสินค้า (กดซิงค์จาก API ก่อน)", "value": "none"}]
-
-    items = [
-        {
-            "type": 10,
-            "content": (
-                f"## 🏷️ แก้ไขชื่อและราคาสินค้า API (`/edit_products`)\n"
-                f"{prod_text}\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"เลือกสินค้าจากดรอปดาวน์เพื่อตั้งชื่อและราคาขายเอง (เมื่อลูกค้ากดซื้อ ระบบจะหักเงินตามราคาที่คุณตั้งและส่งคำสั่งเช่าเข้า API ทันที)"
-            )
-        },
-        {"type": 14, "spacing": 1},
-        {
-            "type": 1,
-            "components": [{
-                "type": 3,
-                "custom_id": "prod:select_edit",
-                "placeholder": "🔽 เลือกสินค้าที่ต้องการแก้ไขชื่อและราคา...",
-                "options": options
-            }]
-        },
-        {
-            "type": 1,
-            "components": [
-                {"type": 2, "style": 3, "label": "🔄 ดึงสินค้าล่าสุดจาก API", "custom_id": "prod:sync_now"}
-            ]
-        }
-    ]
-    return wrap_container(items, color_int=16753920, ephemeral=True)
-
-
-def build_receipt_payload(product_name: str, site_url: str, admin_user: str, admin_pass: str, duration: str, paid: float, remain: float, dm_note: str) -> dict:
-    full_url = site_url if site_url.startswith("http") else f"https://{site_url}"
-    items = [
-        {
-            "type": 10,
-            "content": (
-                f"## ✅ เปิดใช้งานเว็บไซต์สำเร็จ!\n"
-                f"{dm_note}\n"
-                f"**บริการ:** {product_name} (`{duration}`)\n"
-                f"**ชำระเงิน:** `{paid:,.2f} บาท` | **คงเหลือ:** `{remain:,.2f} บาท`\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🌐 **ลิงก์เว็บไซต์:** {full_url}\n"
-                f"👤 **Admin Username:** `{admin_user}`\n"
-                f"🔑 **Admin Password:** `{admin_pass}`\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━"
-            )
-        },
-        {"type": 14, "spacing": 1},
-        {
-            "type": 1,
-            "components": [
-                {"type": 2, "style": 5, "label": "🌐 เปิดหน้าเว็บไซต์", "url": full_url}
-            ]
-        }
-    ]
-    return wrap_container(items, color_int=5763719, ephemeral=True)
-
-
-async def send_dm_receipt(user_id: str, receipt_data: dict) -> bool:
-    if not DISCORD_BOT_TOKEN:
-        return False
-    headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
-    try:
-        ch = await http_client.post("https://discord.com/api/v10/users/@me/channels", headers=headers, json={"recipient_id": user_id})
-        if ch.status_code != 200:
-            return False
-        ch_id = ch.json()["id"]
-        dm_payload = {k: v for k, v in receipt_data.items()}
-        dm_payload["flags"] = IS_COMPONENTS_V2
-        msg = await http_client.post(f"https://discord.com/api/v10/channels/{ch_id}/messages", headers=headers, json=dm_payload)
-        return msg.status_code == 200
-    except Exception:
-        return False
-
-
 # ==========================================
-# 4. Endpoints หน้าเว็บซิงค์คำสั่ง & รับ Discord POST
+# 5. Endpoints ซิงค์คำสั่ง, Auto-Bypass Webhook & Discord Interactions
 # ==========================================
 @app.get("/")
 async def health():
     return {
         "status": "online",
-        "service": "X-RECO Full Reseller Suite",
+        "service": "Key Bypass Pro Bot",
         "upstash_ok": UPSTASH_URL.startswith("http")
     }
 
@@ -542,22 +441,22 @@ async def health():
 async def sync_panel():
     return """<!DOCTYPE html>
 <html lang="th"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
-<title>X-RECO Command Sync</title>
+<title>Key Bypass Bot Sync</title>
 <style>
   body{background:#0d0f14;color:#f1f5f9;font-family:sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px}
   .card{width:100%;max-width:440px;background:#161922;border:1px solid #2a2f3d;border-radius:16px;padding:24px}
-  h2{color:#ff5722;margin:0 0 12px}
+  h2{color:#22c55e;margin:0 0 12px}
   button{width:100%;padding:14px;border:none;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;margin-bottom:10px}
   .btn-sync{background:#22c55e;color:#052e16}
   .btn-check{background:#3b82f6;color:#fff}
   .btn-reset{background:#ef4444;color:#fff}
   pre{background:#090b0f;padding:12px;border-radius:10px;font-size:12px;color:#38bdf8;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow-y:auto}
 </style></head><body><div class="card">
-  <h2>⚡ X-RECO Command Sync</h2>
-  <button class="btn-sync" onclick="run('/register_commands')">🔄 ซิงค์คำสั่งทั้งหมด (7 คำสั่ง)</button>
-  <button class="btn-check" onclick="run('/')">📡 เช็คสถานะเซิร์ฟเวอร์</button>
+  <h2>⚡ Key Bypass Bot Sync (4 คำสั่ง)</h2>
+  <button class="btn-sync" onclick="run('/register_commands')">🔄 ซิงค์คำสั่งใหม่ทั้งหมด (4 คำสั่ง)</button>
+  <button class="btn-check" onclick="run('/')">📡 เช็คสถานะบอท</button>
   <button class="btn-reset" onclick="run('/reset_commands')">🗑️ ล้างคำสั่งเก่าทั้งหมด (Reset)</button>
-  <pre id="out">กดปุ่มด้านบนเพื่อเริ่มทำงาน...</pre>
+  <pre id="out">กดปุ่มสีเขียวด้านบนเพื่ออัปเดตเป็นระบบบายพาส 4 คำสั่งได้เลย...</pre>
 </div><script>
   async function run(path){
     const out=document.getElementById('out');
@@ -573,7 +472,7 @@ async def reset_commands():
     url = f"https://discord.com/api/v10/applications/{DISCORD_APP_ID}/commands"
     headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
     r = await http_client.put(url, headers=headers, json=[])
-    return {"status": r.status_code, "message": "ล้างคำสั่งเก่าทั้งหมดแล้ว", "discord_response": r.json()}
+    return {"status": r.status_code, "message": "ล้างคำสั่งเก่าทั้งหมดเรียบร้อย", "discord_response": r.json()}
 
 
 @app.get("/register_commands")
@@ -581,16 +480,124 @@ async def register_commands():
     url = f"https://discord.com/api/v10/applications/{DISCORD_APP_ID}/commands"
     headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
     commands_payload = [
-        {"name": "setup_store", "description": "วางหน้าร้านเช่าเว็บอัตโนมัติ (ปุ่มทั้งหมดอยู่ในกรอบ Embed)", "type": 1, "default_member_permissions": "8"},
-        {"name": "bot_appearance", "description": "ข้อมูลบอท: แก้ไขหัวข้อ คำอธิบาย สี โลโก้ แบนเนอร์ เวลา ชื่อดรอปดาวน์", "type": 1, "default_member_permissions": "8"},
-        {"name": "api_settings", "description": "หมวดหมู่แก้ไข API: ตั้งค่า API Key, URL API, โอนเงินกระเป๋า, สร้างคีย์", "type": 1, "default_member_permissions": "8"},
-        {"name": "manage_websites", "description": "แก้ไขเว็บไซต์: ดูเว็บลูกค้าทั้งหมด ต่ออายุ เปลี่ยนรหัสแอดมิน ระงับเว็บ", "type": 1, "default_member_permissions": "8"},
-        {"name": "rental_members", "description": "สมาชิกในการเช่า: ดูรายชื่อลูกค้าที่เช่าโมเดลต่างๆ และประวัติการเช่า", "type": 1, "default_member_permissions": "8"},
-        {"name": "bot_status", "description": "ข้อมูลบอท & สถานะ: เช็คปิง API, ปิงฐานข้อมูล และรีเฟรชข้อมูลบอท", "type": 1, "default_member_permissions": "8"},
-        {"name": "edit_products", "description": "การแก้ไขสินค้าของ API: ตั้งชื่อและราคาขายหน้าร้านเอง", "type": 1, "default_member_permissions": "8"}
+        {
+            "name": "bypass_panel",
+            "description": "สร้างแผงบายพาสคีย์อัตโนมัติ (มีปุ่มกดบายพาสใน Embed)",
+            "type": 1,
+            "default_member_permissions": "8"
+        },
+        {
+            "name": "supported_links",
+            "description": "กำหนดลิงก์ที่รองรับการบายพาส และเปิด/ปิดโหมดจำกัดลิงก์",
+            "type": 1,
+            "default_member_permissions": "8"
+        },
+        {
+            "name": "auto_bypass",
+            "description": "ตั้งค่าห้องออโต้บายพาส วางลิงก์ปุ๊บลบข้อความและส่งคีย์ให้อัตโนมัติ",
+            "type": 1,
+            "default_member_permissions": "8",
+            "options": [
+                {
+                    "name": "channel",
+                    "description": "เลือกห้องที่ต้องการเปิดระบบออโต้บายพาส",
+                    "type": 7,
+                    "channel_types": [0],
+                    "required": True
+                }
+            ]
+        },
+        {
+            "name": "bot_status",
+            "description": "ดูข้อมูลบอท สถานะระบบบายพาส และวัดปิงเซิร์ฟเวอร์",
+            "type": 1,
+            "default_member_permissions": "8"
+        }
     ]
     r = await http_client.put(url, headers=headers, json=commands_payload)
     return {"status": r.status_code, "registered_count": len(commands_payload), "discord_response": r.json()}
+
+
+@app.post("/auto_bypass_hook")
+async def auto_bypass_hook(request: Request):
+    """Endpoint สำหรับรับข้อความที่พิมพ์ในห้อง Auto Bypass (จาก Discord Webhook Event หรือ Bridge)"""
+    body = await request.json()
+    channel_id = str(body.get("channel_id", ""))
+    message_id = str(body.get("message_id", ""))
+    content = str(body.get("content", ""))
+    author = body.get("author", {})
+    if author.get("bot"):
+        return {"ignored": "bot_message"}
+
+    data = await load_data()
+    if not channel_id or channel_id != str(data.get("auto_channel_id", "")):
+        return {"ignored": "not_auto_channel"}
+
+    url = extract_url(content)
+    if not url:
+        return {"ignored": "no_url"}
+
+    user_id = str(author.get("id", ""))
+    user_mention = f"<@{user_id}>" if user_id else "สมาชิก"
+
+    # 1. ลบข้อความลิงก์ต้นฉบับของลูกค้าทันที
+    if message_id:
+        await discord_api("DELETE", f"/channels/{channel_id}/messages/{message_id}")
+
+    # 2. เช็กว่าลิงก์ผ่านเงื่อนไขที่กำหนดหรือไม่
+    allowed, info_dom = is_url_allowed(url, data)
+    if not allowed:
+        err_card = wrap_container([{
+            "type": 10,
+            "content": (
+                f"## ❌ ลิงก์นี้ไม่ได้รับอนุญาตในโหมดกรอง\n"
+                f"👤 {user_mention} โดเมน `{info_dom}` ไม่อยู่ในรายการลิงก์ที่รองรับ\n"
+                f"*(แอดมินสามารถปิดโหมดกรองใน `/supported_links` เพื่อให้รับได้ทุกลิงก์)*"
+            )
+        }], color_int=15548997, ephemeral=False)
+        await discord_api("POST", f"/channels/{channel_id}/messages", err_card)
+        return {"status": "blocked_domain"}
+
+    # 3. ส่ง Embed สถานะ "กำลังบายพาสให้ รอสักครู่..."
+    loading_card = wrap_container([{
+        "type": 10,
+        "content": (
+            f"## ⏳ กำลังบายพาสให้ รอสักครู่...\n"
+            f"👤 **ผู้ทำรายการ:** {user_mention}\n"
+            f"🔗 **ลิงก์:** `{url[:70]}...`\n"
+            f"⚙️ ระบบกำลังเจาะข้ามโฆษณาและดึงคีย์อัตโนมัติ..."
+        )
+    }], color_int=16705372, ephemeral=False)
+    sent_msg = await discord_api("POST", f"/channels/{channel_id}/messages", loading_card)
+    sent_msg_id = sent_msg.get("id")
+
+    # 4. รันบายพาสจริง
+    res = await run_bypass_engine(url)
+    data["stats"]["total_bypassed"] = data["stats"].get("total_bypassed", 0) + 1
+
+    if res["success"]:
+        data["stats"]["success_count"] = data["stats"].get("success_count", 0) + 1
+        await save_data(data)
+        final_card = build_result_card(user_mention, res["result"], res["node"], res["elapsed"], is_ephemeral=False)
+    else:
+        await save_data(data)
+        final_card = wrap_container([{
+            "type": 10,
+            "content": (
+                f"## ❌ บายพาสไม่สำเร็จ ({res['elapsed']} วินาที)\n"
+                f"👤 **ผู้ทำรายการ:** {user_mention}\n"
+                f"• **สาเหตุ:** `{res['error']}`\n"
+                f"• ลองตรวจสอบว่าลิงก์ยังไม่หมดอายุแล้วส่งใหม่อีกครั้ง"
+            )
+        }], color_int=15548997, ephemeral=False)
+
+    # 5. แก้ไขข้อความเดิมให้กลายเป็นผลลัพธ์คีย์ที่คัดลอกได้ทันที
+    if sent_msg_id:
+        await discord_api("PATCH", f"/channels/{channel_id}/messages/{sent_msg_id}", final_card)
+    else:
+        await discord_api("POST", f"/channels/{channel_id}/messages", final_card)
+
+    return {"status": "done", "success": res["success"]}
 
 
 @app.post("/interactions")
@@ -611,244 +618,156 @@ async def interactions(request: Request):
     body = json.loads(raw_body)
     itype = body.get("type")
 
+    # 1. Discord PING
     if itype == 1:
         return JSONResponse({"type": 1})
 
     user_obj = body.get("member", {}).get("user") or body.get("user") or {}
     user_id = str(user_obj.get("id", ""))
-    user_name = user_obj.get("global_name") or user_obj.get("username") or "ลูกค้า"
+    user_mention = f"<@{user_id}>" if user_id else "ผู้ใช้"
     perms = int(body.get("member", {}).get("permissions", "0"))
     is_admin = (user_id in ADMIN_IDS) or ((perms & 0x8) == 0x8)
 
+    # 2. Slash Commands (เหลือ 4 คำสั่งตามสเปก)
     if itype == 2:
         cmd = body["data"]["name"]
         data = await load_data()
 
-        if cmd == "setup_store":
-            return JSONResponse({"type": 4, "data": build_storefront(data)})
-
         if not is_admin:
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินร้านเท่านั้นที่ใช้คำสั่งนี้ได้"}})
+            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้"}})
 
-        if cmd == "bot_appearance":
-            return JSONResponse({"type": 4, "data": build_appearance_panel(data)})
+        if cmd == "bypass_panel":
+            return JSONResponse({"type": 4, "data": build_bypass_panel(data)})
 
-        if cmd == "api_settings":
-            wallet_str = "ยังไม่ได้ใส่ API Key"
-            if data.get("api_key"):
-                w = await api_request(data, "GET", "/wallet")
-                wallet_str = str(w.get("balance") or w.get("wallet") or w.get("data", {}).get("balance") or w)
-            return JSONResponse({"type": 4, "data": build_api_panel(data, wallet_str)})
+        if cmd == "supported_links":
+            return JSONResponse({"type": 4, "data": build_supported_links_panel(data)})
 
-        if cmd == "manage_websites":
-            api_note = ""
-            if data.get("api_key"):
-                res = await api_request(data, "GET", "/sites")
-                if isinstance(res, list) or (isinstance(res, dict) and ("sites" in res or "data" in res)):
-                    raw_sites = res if isinstance(res, list) else res.get("sites") or res.get("data") or []
-                    if raw_sites:
-                        api_note = f"📡 *พบข้อมูลเว็บไซต์บน API จำนวน {len(raw_sites)} เว็บ*\n"
-            return JSONResponse({"type": 4, "data": build_websites_panel(data, api_note)})
+        if cmd == "auto_bypass":
+            options = body["data"].get("options", [])
+            target_ch = str(options[0]["value"]) if options else str(body.get("channel_id", ""))
+            data["auto_channel_id"] = target_ch
+            await save_data(data)
 
-        if cmd == "rental_members":
-            return JSONResponse({"type": 4, "data": build_members_panel(data)})
+            guide_payload = build_autobypass_guide_panel(target_ch, data)
+            # ส่ง Embed วิธีบายพาสเข้าไปในห้องที่กำหนดโดยตรง
+            await discord_api("POST", f"/channels/{target_ch}/messages", guide_payload)
 
-        if cmd == "bot_status":
-            t0 = time.perf_counter()
-            await load_data(force_refresh=True)
-            db_ms = (time.perf_counter() - t0) * 1000
-
-            t1 = time.perf_counter()
-            wallet_info = "ยังไม่ตั้งค่า API"
-            if data.get("api_key"):
-                w = await api_request(data, "GET", "/wallet")
-                wallet_info = str(w.get("balance") or w.get("wallet") or w.get("data", {}).get("balance") or w)
-            api_ms = (time.perf_counter() - t1) * 1000
-            return JSONResponse({"type": 4, "data": build_bot_status_panel(data, api_ms, db_ms, wallet_info, 1)})
-
-        if cmd == "edit_products":
-            return JSONResponse({"type": 4, "data": build_edit_products_panel(data)})
-
-    if itype == 3:
-        cid = body["data"]["custom_id"]
-        data = await load_data(force_refresh=(cid == "store:refresh"))
-
-        if cid == "store:check_balance":
-            bal = get_user_balance(data, user_id)
-            return JSONResponse({
-                "type": 4,
-                "data": {"flags": EPHEMERAL, "content": f"💳 **กระเป๋าเงินของ {user_name}**\n• ยอดเงินคงเหลือ: **{bal:,.2f} บาท**\n• User ID: `{user_id}`"}
-            })
-
-        if cid == "store:my_sites":
-            my_list = [r for r in data.get("rentals", []) if r["user_id"] == user_id]
-            if not my_list:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "🌐 คุณยังไม่มีประวัติการเช่าเว็บไซต์ในร้านนี้"}})
-            txt = "\n".join([f"• **{r['model_name']}** | 🌐 {r['url']} | User: `{r['admin_user']}` | Pass: `{r['admin_pass']}`" for r in my_list[-10:]])
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"🌐 **เว็บไซต์ทั้งหมดของคุณ ({len(my_list)} เว็บ):**\n{txt}"}})
-
-        if cid == "store:refresh":
-            return JSONResponse({"type": 7, "data": build_storefront(data)})
-
-        if cid == "store:select_product":
-            mid = body["data"]["values"][0]
-            if mid == "none" or mid not in data.get("models", {}):
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ ยังไม่มีสินค้านี้ กรุณากดรีเฟรชหน้าร้าน"}})
-            prod = data["models"][mid]
-            return JSONResponse({
-                "type": 9,
-                "data": {
-                    "custom_id": f"modal:buy:{mid}",
-                    "title": f"เช่า: {prod['custom_name'][:35]}",
-                    "components": [
-                        {"type": 1, "components": [{"type": 4, "custom_id": "subdomain", "label": "ชื่อโดเมนย่อย (Subdomain)", "style": 1, "placeholder": "เช่น myshop", "required": True}]},
-                        {"type": 1, "components": [{"type": 4, "custom_id": "admin_user", "label": "ตั้งชื่อผู้ใช้แอดมิน (Admin Username)", "style": 1, "placeholder": "เช่น admin", "required": True}]},
-                        {"type": 1, "components": [{"type": 4, "custom_id": "admin_pass", "label": "ตั้งรหัสผ่านแอดมิน (Admin Password)", "style": 1, "placeholder": "รหัสผ่านเข้าหลังบ้าน", "required": True}]},
-                        {"type": 1, "components": [{"type": 4, "custom_id": "duration", "label": "ระยะเวลาเช่า (เช่น 30d)", "style": 1, "value": "30d", "required": True}]}
-                    ]
-                }
-            })
-
-        if cid == "cfg:select_field":
-            if not is_admin:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
-            field = body["data"]["values"][0]
-            if field == "toggle_time":
-                data["appearance"]["show_time"] = not data["appearance"].get("show_time", True)
-                await save_data(data)
-                return JSONResponse({"type": 7, "data": build_appearance_panel(data)})
-
-            labels = {
-                "title": ("แก้ไขหัวข้อร้าน (Title)", "หัวข้อใหม่", data["appearance"].get("title", "")),
-                "description": ("แก้ไขคำอธิบายร้าน", "คำอธิบายใหม่", data["appearance"].get("description", "")),
-                "color": ("แก้ไขสีกรอบ (Hex)", "รหัสสี เช่น #FF4500", data["appearance"].get("color", "#FF4500")),
-                "banner_url": ("แก้ไขรูปแบนเนอร์", "ลิงก์รูปภาพ Banner (เว้นว่างเพื่อลบ)", data["appearance"].get("banner_url", "")),
-                "logo_url": ("แก้ไขรูปโลโก้", "ลิงก์รูปภาพ Logo (เว้นว่างเพื่อลบ)", data["appearance"].get("logo_url", "")),
-                "dropdown_placeholder": ("เปลี่ยนชื่อช่องดรอปดาวน์", "ข้อความในช่องเลือกสินค้า", data["appearance"].get("dropdown_placeholder", ""))
-            }
-            m_title, m_label, m_val = labels[field]
-            return JSONResponse({
-                "type": 9,
-                "data": {
-                    "custom_id": f"modal:cfg:{field}",
-                    "title": m_title[:45],
-                    "components": [
-                        {"type": 1, "components": [{"type": 4, "custom_id": "val", "label": m_label[:45], "style": 2 if field == "description" else 1, "value": m_val[:4000], "required": field not in ("banner_url", "logo_url")}]}
-                    ]
-                }
-            })
-
-        if cid == "api:select_action":
-            if not is_admin:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
-            act = body["data"]["values"][0]
-
-            if act == "edit_api":
-                return JSONResponse({
-                    "type": 9,
-                    "data": {
-                        "custom_id": "modal:api:edit",
-                        "title": "ตั้งค่า API Key & URL API",
-                        "components": [
-                            {"type": 1, "components": [{"type": 4, "custom_id": "api_url", "label": "URL API หลัก", "style": 1, "value": data.get("api_url", "https://x-reco.xyz/v2/reseller"), "required": True}]},
-                            {"type": 1, "components": [{"type": 4, "custom_id": "api_key", "label": "X-Api-Key", "style": 1, "value": data.get("api_key", ""), "required": True}]}
-                        ]
-                    }
-                })
-
-            if act == "sync_models":
-                if not data.get("api_key"):
-                    return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ กรุณาตั้งค่า API Key ก่อนซิงค์สินค้า"}})
-                res = await api_request(data, "GET", "/models")
-                raw_models = res if isinstance(res, list) else res.get("models") or res.get("data") or []
-                if not raw_models:
-                    return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"❌ ไม่พบข้อมูลโมเดลจาก API: `{res}`"}})
-                for item in raw_models:
-                    mid = str(item.get("id") or item.get("model_id"))
-                    orig_name = item.get("name") or item.get("title") or f"Model #{mid}"
-                    cost = float(item.get("price") or item.get("reseller_price") or 0)
-                    if mid not in data["models"]:
-                        data["models"][mid] = {"custom_name": orig_name, "sell_price": cost, "cost_price": cost}
-                    else:
-                        data["models"][mid]["cost_price"] = cost
-                await save_data(data)
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ ซิงค์โมเดลจาก API สำเร็จทั้งหมด **{len(raw_models)}** รายการ!"}})
-
-            if act == "wallet_transfer":
-                return JSONResponse({
-                    "type": 9,
-                    "data": {
-                        "custom_id": "modal:api:wallet",
-                        "title": "ย้ายเงินกระเป๋าตัวแทน (Wallet)",
-                        "components": [
-                            {"type": 1, "components": [{"type": 4, "custom_id": "direction", "label": "ทิศทาง (พิมพ์: in หรือ out)", "style": 1, "value": "in", "required": True}]},
-                            {"type": 1, "components": [{"type": 4, "custom_id": "amount", "label": "จำนวนเงิน (บาท)", "style": 1, "placeholder": "เช่น 500", "required": True}]}
-                        ]
-                    }
-                })
-
-            if act == "create_keys":
-                return JSONResponse({
-                    "type": 9,
-                    "data": {
-                        "custom_id": "modal:api:keys",
-                        "title": "สร้างคีย์ไปขายต่อ (Generate Keys)",
-                        "components": [
-                            {"type": 1, "components": [{"type": 4, "custom_id": "model_id", "label": "รหัส Model ID", "style": 1, "placeholder": "เช่น 6", "required": True}]},
-                            {"type": 1, "components": [{"type": 4, "custom_id": "duration", "label": "ระยะเวลา (เช่น 30d)", "style": 1, "value": "30d", "required": True}]},
-                            {"type": 1, "components": [{"type": 4, "custom_id": "qty", "label": "จำนวนคีย์ที่ต้องการสร้าง", "style": 1, "value": "5", "required": True}]}
-                        ]
-                    }
-                })
-
-            if act == "add_user_bal":
-                return JSONResponse({
-                    "type": 9,
-                    "data": {
-                        "custom_id": "modal:api:add_bal",
-                        "title": "เติมเครดิตให้ลูกค้า",
-                        "components": [
-                            {"type": 1, "components": [{"type": 4, "custom_id": "target_id", "label": "Discord User ID ลูกค้า", "style": 1, "required": True}]},
-                            {"type": 1, "components": [{"type": 4, "custom_id": "amount", "label": "จำนวนเงิน (บาท) [ติดลบเพื่อหัก]", "style": 1, "required": True}]}
-                        ]
-                    }
-                })
-
-        if cid == "site:select_domain":
-            if not is_admin:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
-            dom_val = body["data"]["values"][0]
-            default_dom = "" if dom_val == "manual" else dom_val
-            return JSONResponse({
-                "type": 9,
-                "data": {
-                    "custom_id": "modal:site:manage",
-                    "title": "จัดการเว็บไซต์ลูกค้า (API)",
-                    "components": [
-                        {"type": 1, "components": [{"type": 4, "custom_id": "domain", "label": "ชื่อ Subdomain ของเว็บ", "style": 1, "value": default_dom, "required": True}]},
-                        {"type": 1, "components": [{"type": 4, "custom_id": "action", "label": "คำสั่ง (พิมพ์: renew / pass / pause)", "style": 1, "placeholder": "renew = ต่ออายุ, pass = แก้รหัส, pause = ระงับ", "required": True}]},
-                        {"type": 1, "components": [{"type": 4, "custom_id": "extra", "label": "ค่าเพิ่มเติม (30d สำหรับ renew / รหัสผ่านใหม่)", "style": 1, "required": False}]}
-                    ]
-                }
-            })
-
-        if cid == "member:inspect":
-            if not is_admin:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
-            target_uid = body["data"]["values"][0]
-            if target_uid == "none":
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "ยังไม่มีข้อมูลสมาชิก"}})
-            u_rentals = [r for r in data.get("rentals", []) if r["user_id"] == target_uid]
-            bal = get_user_balance(data, target_uid)
-            detail_lines = [
-                f"• **{r['model_name']}** | เว็บ: {r['url']} | User: `{r['admin_user']}` | Pass: `{r['admin_pass']}` | `{r['duration']}` ({r['created_at']})"
-                for r in u_rentals
-            ]
             return JSONResponse({
                 "type": 4,
                 "data": {
                     "flags": EPHEMERAL,
-                    "content": f"👤 **ข้อมูลสมาชิก <@{target_uid}> (`{target_uid}`)**\n💰 ยอดเงินคงเหลือ: **{bal:,.2f} บาท**\n📦 **ประวัติการเช่า ({len(u_rentals)} รายการ):**\n" + ("\n".join(detail_lines) if detail_lines else "ไม่มี")
+                    "content": (
+                        f"✅ ตั้งค่าห้องออโต้บายพาสเป็น <#{target_ch}> และส่งกล่องแนะนำวิธีใช้งานเรียบร้อยแล้ว!\n"
+                        f"*(หมายเหตุ: เนื่องจากบอททำงานแบบ Serverless HTTP ไม่มี Gateway ออนไลน์ 24 ชม. หากต้องการให้บอทอ่านข้อความที่คนพิมพ์วางในห้อง <#{target_ch}> อัตโนมัติ ให้เชื่อม Webhook/Event ส่งมาที่ `POST https://xreco-bot-zxoz.vercel.app/auto_bypass_hook` หรือกดปุ่มวางลิงก์ใน Embed ได้ทันที)*"
+                    )
+                }
+            })
+
+        if cmd == "bot_status":
+            t0 = time.perf_counter()
+            data = await load_data(force_refresh=True)
+            db_ms = (time.perf_counter() - t0) * 1000
+
+            t1 = time.perf_counter()
+            try:
+                await http_client.get("https://api.bypass.vip/", timeout=3.0)
+            except Exception:
+                pass
+            api_ms = (time.perf_counter() - t1) * 1000
+
+            return JSONResponse({"type": 4, "data": build_bot_status_panel(data, db_ms, api_ms, 1)})
+
+    # 3. Button Interactions
+    if itype == 3:
+        cid = body["data"]["custom_id"]
+        data = await load_data()
+
+        if cid == "bypass:open_modal":
+            return JSONResponse({
+                "type": 9,
+                "data": {
+                    "custom_id": "modal:bypass_submit",
+                    "title": "⚡ บายพาสคีย์อัตโนมัติ",
+                    "components": [
+                        {
+                            "type": 1,
+                            "components": [{
+                                "type": 4,
+                                "custom_id": "target_url",
+                                "label": "วางลิงก์ที่ต้องการบายพาสที่นี่",
+                                "style": 1,
+                                "placeholder": "https://linkvertise.com/... หรือลิงก์รับคีย์ตัวรัน",
+                                "required": True
+                            }]
+                        }
+                    ]
+                }
+            })
+
+        if cid == "bypass:view_domains":
+            strict = data.get("strict_mode", False)
+            mode_str = "🔒 เปิดโหมดกรอง (รับเฉพาะลิงก์ในรายการ)" if strict else "🌐 ปิดโหมดกรอง (รับทุกลิงก์อัตโนมัติ)"
+            doms = ", ".join([f"`{d}`" for d in data.get("allowed_domains", [])])
+            return JSONResponse({
+                "type": 4,
+                "data": {
+                    "flags": EPHEMERAL,
+                    "content": f"**สถานะปัจจุบัน:** {mode_str}\n\n**รายการโดเมนที่กำหนดไว้:**\n{doms}"
+                }
+            })
+
+        if cid == "links:toggle_strict":
+            if not is_admin:
+                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
+            data["strict_mode"] = not data.get("strict_mode", False)
+            await save_data(data)
+            return JSONResponse({"type": 7, "data": build_supported_links_panel(data)})
+
+        if cid == "links:add_modal":
+            if not is_admin:
+                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
+            return JSONResponse({
+                "type": 9,
+                "data": {
+                    "custom_id": "modal:links_add",
+                    "title": "เพิ่มลิงก์/โดเมนที่รองรับ",
+                    "components": [
+                        {
+                            "type": 1,
+                            "components": [{
+                                "type": 4,
+                                "custom_id": "domains",
+                                "label": "ใส่ชื่อโดเมน (คั่นด้วยลูกน้ำ , หากใส่หลายเว็บ)",
+                                "style": 2,
+                                "placeholder": "เช่น linkvertise.com, work.ink, lootdest.org",
+                                "required": True
+                            }]
+                        }
+                    ]
+                }
+            })
+
+        if cid == "links:remove_modal":
+            if not is_admin:
+                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
+            return JSONResponse({
+                "type": 9,
+                "data": {
+                    "custom_id": "modal:links_remove",
+                    "title": "ลบลิงก์/โดเมนออกจากรายการ",
+                    "components": [
+                        {
+                            "type": 1,
+                            "components": [{
+                                "type": 4,
+                                "custom_id": "domain",
+                                "label": "พิมพ์ชื่อโดเมนที่ต้องการลบออก",
+                                "style": 1,
+                                "placeholder": "เช่น work.ink",
+                                "required": True
+                            }]
+                        }
+                    ]
                 }
             })
 
@@ -861,193 +780,87 @@ async def interactions(request: Request):
             db_ms = (time.perf_counter() - t0) * 1000
 
             t1 = time.perf_counter()
-            wallet_info = "ยังไม่ตั้งค่า API"
-            if data.get("api_key"):
-                w = await api_request(data, "GET", "/wallet")
-                wallet_info = str(w.get("balance") or w.get("wallet") or w.get("data", {}).get("balance") or w)
+            try:
+                await http_client.get("https://api.bypass.vip/", timeout=3.0)
+            except Exception:
+                pass
             api_ms = (time.perf_counter() - t1) * 1000
-            return JSONResponse({"type": 7, "data": build_bot_status_panel(data, api_ms, db_ms, wallet_info, count)})
+            return JSONResponse({"type": 7, "data": build_bot_status_panel(data, db_ms, api_ms, count)})
 
-        if cid == "prod:sync_now":
-            if not is_admin:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
-            if not data.get("api_key"):
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ กรุณาตั้งค่า API Key ใน `/api_settings` ก่อน"}})
-            res = await api_request(data, "GET", "/models")
-            raw_models = res if isinstance(res, list) else res.get("models") or res.get("data") or []
-            for item in raw_models:
-                mid = str(item.get("id") or item.get("model_id"))
-                orig_name = item.get("name") or item.get("title") or f"Model #{mid}"
-                cost = float(item.get("price") or item.get("reseller_price") or 0)
-                if mid not in data["models"]:
-                    data["models"][mid] = {"custom_name": orig_name, "sell_price": cost, "cost_price": cost}
-                else:
-                    data["models"][mid]["cost_price"] = cost
-            await save_data(data)
-            return JSONResponse({"type": 7, "data": build_edit_products_panel(data)})
-
-        if cid == "prod:select_edit":
-            if not is_admin:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ เฉพาะแอดมินเท่านั้น"}})
-            mid = body["data"]["values"][0]
-            if mid == "none" or mid not in data.get("models", {}):
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ กรุณากดซิงค์สินค้าจาก API ก่อน"}})
-            info = data["models"][mid]
-            return JSONResponse({
-                "type": 9,
-                "data": {
-                    "custom_id": f"modal:prod:edit:{mid}",
-                    "title": f"แก้ไขสินค้า #{mid}",
-                    "components": [
-                        {"type": 1, "components": [{"type": 4, "custom_id": "new_name", "label": "ชื่อสินค้าที่แสดงในร้าน", "style": 1, "value": info["custom_name"], "required": True}]},
-                        {"type": 1, "components": [{"type": 4, "custom_id": "new_price", "label": "ราคาขายหน้าร้าน (บาท)", "style": 1, "value": str(info["sell_price"]), "required": True}]}
-                    ]
-                }
-            })
-
+    # 4. Modal Submits
     if itype == 5:
         mcid = body["data"]["custom_id"]
         fields = {row["components"][0]["custom_id"]: row["components"][0]["value"].strip() for row in body["data"]["components"]}
         data = await load_data()
 
-        if mcid.startswith("modal:cfg:"):
-            field = mcid.split(":")[2]
-            data["appearance"][field] = fields.get("val", "")
+        if mcid == "modal:links_add":
+            raw_list = [x.strip().lower().replace("https://", "").replace("http://", "").split("/")[0] for x in fields["domains"].split(",") if x.strip()]
+            added = []
+            for d in raw_list:
+                if d and d not in data["allowed_domains"]:
+                    data["allowed_domains"].append(d)
+                    added.append(d)
             await save_data(data)
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ อัปเดตการตั้งค่า `{field}` เรียบร้อยแล้ว! (กดปุ่ม **🔄 รีเฟรช** ที่หน้าร้านเพื่อดูผลทันที)"}})
+            return JSONResponse({
+                "type": 4,
+                "data": {
+                    "flags": EPHEMERAL,
+                    "content": f"✅ เพิ่มโดเมนที่รองรับเรียบร้อย: `{', '.join(added) if added else 'ไม่มีรายการใหม่ (มีอยู่แล้ว)'}`"
+                }
+            })
 
-        if mcid == "modal:api:edit":
-            new_url = fields["api_url"].rstrip("/")
-            new_key = fields["api_key"]
-            res = await api_request(data, "GET", "/models", override_key=new_key, override_url=new_url)
-            if not res or (isinstance(res, dict) and (res.get("status") == "error" or "error" in res)):
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"❌ เชื่อมต่อ API ไม่สำเร็จ: `{res}`"}})
+        if mcid == "modal:links_remove":
+            target_d = fields["domain"].lower().replace("https://", "").replace("http://", "").split("/")[0]
+            if target_d in data["allowed_domains"]:
+                data["allowed_domains"].remove(target_d)
+                await save_data(data)
+                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"🗑️ ลบโดเมน `{target_d}` ออกจากรายการแล้ว"}})
+            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"❌ ไม่พบโดเมน `{target_d}` ในรายการ"}})
 
-            data["api_url"] = new_url
-            data["api_key"] = new_key
-            raw_models = res if isinstance(res, list) else res.get("models") or res.get("data") or []
-            for item in raw_models:
-                mid = str(item.get("id") or item.get("model_id"))
-                orig_name = item.get("name") or item.get("title") or f"Model #{mid}"
-                cost = float(item.get("price") or item.get("reseller_price") or 0)
-                if mid not in data["models"]:
-                    data["models"][mid] = {"custom_name": orig_name, "sell_price": cost, "cost_price": cost}
+        if mcid == "modal:bypass_submit":
+            raw_input = fields["target_url"]
+            url = extract_url(raw_input)
+            if not url:
+                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ รูปแบบลิงก์ไม่ถูกต้อง กรุณาวางลิงก์ที่ขึ้นต้นด้วย `http://` หรือ `https://`"}})
+
+            allowed, info_dom = is_url_allowed(url, data)
+            if not allowed:
+                return JSONResponse({
+                    "type": 4,
+                    "data": {
+                        "flags": EPHEMERAL,
+                        "content": f"❌ **ลิงก์นี้ไม่ได้รับอนุญาต!**\nขณะนี้แอดมินเปิดโหมดกรองเฉพาะลิงก์ที่กำหนดไว้ (ไม่รองรับ `{info_dom}`)"
+                    }
+                })
+
+            # ตอบกลับ Deferred Ephemeral (Type 5) ทันทีเพื่อไม่ให้ติด Limit 3 วินาทีของ Discord
+            interaction_token = body["token"]
+            app_id = body["application_id"]
+
+            async def background_bypass():
+                res = await run_bypass_engine(url)
+                db_latest = await load_data()
+                db_latest["stats"]["total_bypassed"] = db_latest["stats"].get("total_bypassed", 0) + 1
+
+                if res["success"]:
+                    db_latest["stats"]["success_count"] = db_latest["stats"].get("success_count", 0) + 1
+                    await save_data(db_latest)
+                    payload = build_result_card(user_mention, res["result"], res["node"], res["elapsed"], is_ephemeral=True)
                 else:
-                    data["models"][mid]["cost_price"] = cost
-            await save_data(data)
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ บันทึก API URL และ Key สำเร็จ! ซิงค์โมเดลเข้ามาแล้ว **{len(raw_models)}** รายการ"}})
+                    await save_data(db_latest)
+                    payload = wrap_container([{
+                        "type": 10,
+                        "content": (
+                            f"## ❌ บายพาสไม่สำเร็จ ({res['elapsed']} วินาที)\n"
+                            f"• **สาเหตุ:** `{res['error']}`\n"
+                            f"• ลองตรวจสอบลิงก์หรือลองกดบายพาสใหม่อีกครั้ง"
+                        )
+                    }], color_int=15548997, ephemeral=True)
 
-        if mcid == "modal:api:wallet":
-            res = await api_request(data, "POST", "/wallet", form_data={"direction": fields["direction"], "amount": fields["amount"]})
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"💸 ผลลัพธ์โอนเงินกระเป๋าตัวแทน:\n```json\n{json.dumps(res, ensure_ascii=False, indent=2)}\n```"}})
+                webhook_edit_url = f"https://discord.com/api/v10/webhooks/{app_id}/{interaction_token}/messages/@original"
+                await http_client.patch(webhook_edit_url, json=payload)
 
-        if mcid == "modal:api:keys":
-            res = await api_request(data, "POST", "/keys", form_data={"model_id": int(fields["model_id"]), "duration": fields["duration"], "qty": int(fields["qty"])})
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"🎟️ ผลลัพธ์สร้างคีย์:\n```json\n{json.dumps(res, ensure_ascii=False, indent=2)}\n```"}})
-
-        if mcid == "modal:api:add_bal":
-            try:
-                amt = float(fields["amount"])
-            except ValueError:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ จำนวนเงินไม่ถูกต้อง"}})
-            new_bal = update_user_balance(data, fields["target_id"], amt)
-            await save_data(data)
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ ปรับยอดเงิน <@{fields['target_id']}> จำนวน `{amt:+,.2f}` บาท | คงเหลือ **{new_bal:,.2f} บาท**"}})
-
-        if mcid == "modal:site:manage":
-            dom = fields["domain"].lower()
-            act = fields["action"].lower()
-            ext = fields.get("extra", "")
-
-            if act == "renew":
-                res = await api_request(data, "POST", "/renew", form_data={"domain": dom, "duration": ext or "30d"})
-            elif act == "pass":
-                res = await api_request(data, "POST", "/site", form_data={"domain": dom, "admin_password": ext})
-                for r in data.get("rentals", []):
-                    if r["subdomain"] == dom:
-                        r["admin_pass"] = ext
-                await save_data(data)
-            elif act == "pause":
-                res = await api_request(data, "POST", "/pause", form_data={"domain": dom})
-                for r in data.get("rentals", []):
-                    if r["subdomain"] == dom:
-                        r["status"] = "paused"
-                await save_data(data)
-            else:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ คำสั่งต้องเป็น `renew`, `pass`, หรือ `pause` เท่านั้น"}})
-
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"🌐 ผลลัพธ์จัดการเว็บ `{dom}` (`{act}`):\n```json\n{json.dumps(res, ensure_ascii=False, indent=2)}\n```"}})
-
-        if mcid.startswith("modal:prod:edit:"):
-            mid = mcid.split(":")[3]
-            try:
-                price_val = float(fields["new_price"])
-            except ValueError:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ กรอกราคาเป็นตัวเลขเท่านั้น"}})
-            data["models"][mid]["custom_name"] = fields["new_name"]
-            data["models"][mid]["sell_price"] = price_val
-            await save_data(data)
-            return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"✅ แก้ไขสินค้า #{mid} เรียบร้อย:\n• ชื่อ: **{fields['new_name']}**\n• ราคาขายหน้าร้าน: **{price_val:,.2f} บาท**"}})
-
-        if mcid.startswith("modal:buy:"):
-            mid = mcid.split(":")[2]
-            prod = data["models"].get(mid)
-            if not prod:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "❌ ไม่พบสินค้านี้ในระบบ"}})
-
-            sell_price = float(prod["sell_price"])
-            user_bal = get_user_balance(data, user_id)
-            if user_bal < sell_price:
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"❌ **ยอดเงินไม่พอ!** ราคา `{sell_price:,.2f} บาท` (คุณมี `{user_bal:,.2f} บาท`)"}})
-
-            update_user_balance(data, user_id, -sell_price)
-            await save_data(data)
-
-            sub = fields["subdomain"].lower()
-            a_user = fields["admin_user"]
-            a_pass = fields["admin_pass"]
-            dur = fields["duration"]
-
-            res = await api_request(data, "POST", "/create", json_body={
-                "model_id": int(mid),
-                "duration": dur,
-                "subdomain": sub,
-                "admin_username": a_user,
-                "admin_password": a_pass
-            })
-
-            if not res or (isinstance(res, dict) and (res.get("status") == "error" or res.get("success") is False or "error" in res)):
-                refund = update_user_balance(data, user_id, sell_price)
-                await save_data(data)
-                return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": f"❌ สร้างเว็บไม่สำเร็จ (คืนเงินอัตโนมัติ `{refund:,.2f} บาท`): `{res}`"}})
-
-            site_url = res.get("url") or res.get("domain") or res.get("data", {}).get("url") or f"https://{sub}.x-reco.xyz"
-            full_url = site_url if site_url.startswith("http") else f"https://{site_url}"
-            remain = get_user_balance(data, user_id)
-
-            data["rentals"].append({
-                "id": f"R{int(time.time())}",
-                "user_id": user_id,
-                "user_name": user_name,
-                "model_id": mid,
-                "model_name": prod["custom_name"],
-                "subdomain": sub,
-                "url": full_url,
-                "admin_user": a_user,
-                "admin_pass": a_pass,
-                "duration": dur,
-                "price": sell_price,
-                "status": "active",
-                "created_at": now_bkk()
-            })
-            await save_data(data)
-
-            receipt = build_receipt_payload(prod["custom_name"], full_url, a_user, a_pass, dur, sell_price, remain, "📩 ส่งสำเนาเข้า DM เรียบร้อยแล้ว")
-            dm_ok = await send_dm_receipt(user_id, receipt)
-            if not dm_ok:
-                receipt["components"][0]["components"][0]["content"] = receipt["components"][0]["components"][0]["content"].replace(
-                    "📩 ส่งสำเนาเข้า DM เรียบร้อยแล้ว", "⚠️ ส่ง DM ไม่ได้ (คุณปิดรับข้อความ) กรุณาบันทึกรหัสผ่านทันที!"
-                )
-            return JSONResponse({"type": 4, "data": receipt})
+            asyncio.create_task(background_bypass())
+            return JSONResponse({"type": 5, "data": {"flags": EPHEMERAL}})
 
     return JSONResponse({"type": 4, "data": {"flags": EPHEMERAL, "content": "Unknown interaction"}})
