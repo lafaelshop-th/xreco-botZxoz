@@ -9,53 +9,78 @@ from nacl.exceptions import BadSignatureError
 
 app = FastAPI()
 
-# ดึงค่าจาก Environment Variables บน Vercel
-DISCORD_PUBLIC_KEY = os.environ.get("DISCORD_PUBLIC_KEY", "")
-DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "")
-DISCORD_APP_ID = os.environ.get("DISCORD_APP_ID", "")
-ADMIN_IDS = [x.strip() for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()]
 
-UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "")
-UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+def clean_env(key: str, default: str = "") -> str:
+    return os.environ.get(key, default).strip().strip('"').strip("'")
+
+
+DISCORD_PUBLIC_KEY = clean_env("DISCORD_PUBLIC_KEY")
+DISCORD_BOT_TOKEN = clean_env("DISCORD_BOT_TOKEN")
+DISCORD_APP_ID = clean_env("DISCORD_APP_ID")
+ADMIN_IDS = [x.strip() for x in clean_env("ADMIN_IDS").split(",") if x.strip()]
+
+UPSTASH_URL = clean_env("UPSTASH_REDIS_REST_URL")
+UPSTASH_TOKEN = clean_env("UPSTASH_REDIS_REST_TOKEN")
 
 API_BASE = "https://x-reco.xyz/v2/reseller"
-IS_COMPONENTS_V2 = 32768  # 1 << 15
-EPHEMERAL = 64            # 1 << 6
+IS_COMPONENTS_V2 = 32768
+EPHEMERAL = 64
+
+# ใช้ Client ตัวเดียวค้างไว้ + Cache ในหน่วยความจำ ลดเวลาตอบกลับเหลือ < 200ms
+http_client = httpx.AsyncClient(timeout=6.0)
+_DB_CACHE = None
 
 
-# ==========================================
-# 1. ระบบฐานข้อมูล Upstash Redis (กันข้อมูลหายบน Serverless)
-# ==========================================
-async def load_data() -> dict:
-    default_data = {
+def default_db() -> dict:
+    return {
         "api_key": "",
         "store_name": "X-RECO AUTO STORE",
         "models": {},
         "users": {}
     }
-    if not UPSTASH_URL or not UPSTASH_TOKEN:
-        return default_data
-    async with httpx.AsyncClient() as client:
-        r = await client.get(
+
+
+# ==========================================
+# 1. ระบบฐานข้อมูล Upstash Redis + Fast Cache
+# ==========================================
+async def load_data(force_refresh: bool = False) -> dict:
+    global _DB_CACHE
+    if _DB_CACHE is not None and not force_refresh:
+        return _DB_CACHE
+
+    if not UPSTASH_URL.startswith("http") or not UPSTASH_TOKEN:
+        _DB_CACHE = default_db()
+        return _DB_CACHE
+
+    try:
+        r = await http_client.get(
             f"{UPSTASH_URL}/get/xreco_store_db",
             headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}
         )
         res = r.json().get("result")
         if not res:
-            await save_data(default_data)
-            return default_data
-        return json.loads(res)
+            data = default_db()
+            await save_data(data)
+            return data
+        _DB_CACHE = json.loads(res)
+        return _DB_CACHE
+    except Exception:
+        return _DB_CACHE if _DB_CACHE is not None else default_db()
 
 
 async def save_data(data: dict):
-    if not UPSTASH_URL or not UPSTASH_TOKEN:
+    global _DB_CACHE
+    _DB_CACHE = data
+    if not UPSTASH_URL.startswith("http") or not UPSTASH_TOKEN:
         return
-    async with httpx.AsyncClient() as client:
-        await client.post(
+    try:
+        await http_client.post(
             f"{UPSTASH_URL}/set/xreco_store_db",
             headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
             content=json.dumps(data, ensure_ascii=False)
         )
+    except Exception:
+        pass
 
 
 def get_user_balance(data: dict, user_id: str) -> float:
@@ -74,18 +99,20 @@ def update_user_balance(data: dict, user_id: str, delta: float) -> float:
 # ==========================================
 async def xreco_req(method: str, endpoint: str, api_key: str, data=None, json_body=None) -> dict:
     headers = {"X-Api-Key": api_key}
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    try:
         if method == "GET":
-            r = await client.get(f"{API_BASE}{endpoint}", headers=headers)
+            r = await http_client.get(f"{API_BASE}{endpoint}", headers=headers)
         elif json_body is not None:
             headers["Content-Type"] = "application/json"
-            r = await client.post(f"{API_BASE}{endpoint}", headers=headers, json=json_body)
+            r = await http_client.post(f"{API_BASE}{endpoint}", headers=headers, json=json_body)
         else:
-            r = await client.post(f"{API_BASE}{endpoint}", headers=headers, data=data)
+            r = await http_client.post(f"{API_BASE}{endpoint}", headers=headers, data=data)
         try:
             return r.json()
         except Exception:
             return {"error": r.text}
+    except Exception as e:
+        return {"error": f"เชื่อมต่อ x-reco ไม่สำเร็จ: {str(e)}"}
 
 
 # ==========================================
@@ -115,11 +142,11 @@ def build_storefront_payload(data: dict) -> dict:
         "flags": IS_COMPONENTS_V2,
         "components": [
             {
-                "type": 17,  # Container (Embed หลักที่ครอบปุ่มทั้งหมด)
+                "type": 17,
                 "accent_color": 16729344,
                 "components": [
                     {
-                        "type": 10,  # Text Display
+                        "type": 10,
                         "content": (
                             f"## 🏪 {store_name}\n"
                             f"ระบบเช่าเว็บไซต์และบริการอัตโนมัติ 24 ชม. เปิดใช้งานทันทีหลังชำระเงิน\n"
@@ -130,9 +157,9 @@ def build_storefront_payload(data: dict) -> dict:
                             f"เลือกบริการจากเมนูด้านล่างเพื่อกรอกชื่อเว็บและรหัสผ่านแอดมิน"
                         )
                     },
-                    {"type": 14, "spacing": 1},  # Separator
+                    {"type": 14, "spacing": 1},
                     {
-                        "type": 1,  # Action Row (Dropdown อยู่ใน Container)
+                        "type": 1,
                         "components": [
                             {
                                 "type": 3,
@@ -143,7 +170,7 @@ def build_storefront_payload(data: dict) -> dict:
                         ]
                     },
                     {
-                        "type": 1,  # Action Row (ปุ่มกดทั้งหมดอยู่ใน Container)
+                        "type": 1,
                         "components": [
                             {"type": 2, "style": 2, "label": "💳 เช็คยอดเงินของฉัน", "custom_id": "store:check_balance"},
                             {"type": 2, "style": 1, "label": "🔄 รีเฟรชรายการสินค้า", "custom_id": "store:refresh"},
@@ -244,15 +271,17 @@ async def send_dm_receipt(user_id: str, receipt_data: dict) -> bool:
     if not DISCORD_BOT_TOKEN:
         return False
     headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient() as client:
-        ch = await client.post("https://discord.com/api/v10/users/@me/channels", headers=headers, json={"recipient_id": user_id})
+    try:
+        ch = await http_client.post("https://discord.com/api/v10/users/@me/channels", headers=headers, json={"recipient_id": user_id})
         if ch.status_code != 200:
             return False
         ch_id = ch.json()["id"]
         dm_payload = {k: v for k, v in receipt_data.items()}
-        dm_payload["flags"] = IS_COMPONENTS_V2  # ตัด Ephemeral ออกตอนส่งเข้า DM
-        msg = await client.post(f"https://discord.com/api/v10/channels/{ch_id}/messages", headers=headers, json=dm_payload)
+        dm_payload["flags"] = IS_COMPONENTS_V2
+        msg = await http_client.post(f"https://discord.com/api/v10/channels/{ch_id}/messages", headers=headers, json=dm_payload)
         return msg.status_code == 200
+    except Exception:
+        return False
 
 
 # ==========================================
@@ -260,23 +289,25 @@ async def send_dm_receipt(user_id: str, receipt_data: dict) -> bool:
 # ==========================================
 @app.get("/")
 async def health():
-    return {"status": "online", "service": "X-RECO Discord Interactions Endpoint"}
+    return {
+        "status": "online",
+        "service": "X-RECO Discord Interactions Endpoint",
+        "upstash_ok": UPSTASH_URL.startswith("http")
+    }
 
 
 @app.get("/register_commands")
 async def register_commands():
-    """เปิดลิงก์นี้ 1 ครั้งหลัง Deploy เพื่อลงทะเบียนคำสั่ง /setup_store เข้า Discord"""
     url = f"https://discord.com/api/v10/applications/{DISCORD_APP_ID}/commands"
     headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
     payload = [{
         "name": "setup_store",
         "description": "วางหน้าร้านเช่าเว็บอัตโนมัติ (ปุ่มทั้งหมดอยู่ในกรอบ Embed)",
         "type": 1,
-        "default_member_permissions": "8"  # เฉพาะ Administrator
+        "default_member_permissions": "8"
     }]
-    async with httpx.AsyncClient() as client:
-        r = await client.put(url, headers=headers, json=payload)
-        return {"status": r.status_code, "discord_response": r.json()}
+    r = await http_client.put(url, headers=headers, json=payload)
+    return {"status": r.status_code, "discord_response": r.json()}
 
 
 @app.post("/interactions")
@@ -297,7 +328,7 @@ async def interactions(request: Request):
     body = json.loads(raw_body)
     itype = body.get("type")
 
-    # 1. Discord PING Verification (ตอนกด Save URL ในหน้า Developer Portal)
+    # 1. Discord PING
     if itype == 1:
         return JSONResponse({"type": 1})
 
@@ -314,10 +345,10 @@ async def interactions(request: Request):
             data = await load_data()
             return JSONResponse({"type": 4, "data": build_storefront_payload(data)})
 
-    # 3. กดปุ่ม / เลือก Dropdown (Message Component)
+    # 3. กดปุ่ม / เลือก Dropdown
     if itype == 3:
         cid = body["data"]["custom_id"]
-        data = await load_data()
+        data = await load_data(force_refresh=(cid == "store:refresh"))
 
         if cid == "store:check_balance":
             bal = get_user_balance(data, user_id)
