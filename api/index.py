@@ -7,7 +7,7 @@ import asyncio
 from urllib.parse import urlparse, quote
 from datetime import datetime, timezone, timedelta
 import httpx
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, Query
 from fastapi.responses import JSONResponse, HTMLResponse
 from nacl.signing import VerifyKey
 from nacl.exceptions import BadSignatureError
@@ -31,13 +31,23 @@ IS_COMPONENTS_V2 = 32768
 EPHEMERAL = 64
 BKK_TZ = timezone(timedelta(hours=7))
 
-http_client = httpx.AsyncClient(
+# แยก Client สำหรับเว็บทั่วไป กับ Client สำหรับ Discord API (ป้องกัน Cloudflare 403)
+web_client = httpx.AsyncClient(
     timeout=12.0,
     follow_redirects=True,
     headers={
         "User-Agent": "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
 )
+
+discord_client = httpx.AsyncClient(
+    timeout=10.0,
+    headers={
+        "User-Agent": "DiscordBot (https://xreco-bot-zxoz.vercel.app, 1.0)",
+        "Content-Type": "application/json"
+    }
+)
+
 _DB_CACHE = None
 
 
@@ -47,7 +57,7 @@ def now_bkk() -> str:
 
 def default_db() -> dict:
     return {
-        "strict_mode": False,  # False = ปิด (รับทุกลิงก์), True = เปิด (รับเฉพาะลิงก์ที่กำหนด)
+        "strict_mode": False,
         "allowed_domains": [
             "linkvertise.com",
             "link-target.net",
@@ -94,7 +104,7 @@ async def load_data(force_refresh: bool = False) -> dict:
         return _DB_CACHE
 
     try:
-        r = await http_client.get(
+        r = await web_client.get(
             f"{UPSTASH_URL}/get/xreco_bypass_db",
             headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}
         )
@@ -118,7 +128,7 @@ async def save_data(data: dict):
     if not UPSTASH_URL.startswith("http") or not UPSTASH_TOKEN:
         return
     try:
-        await http_client.post(
+        await web_client.post(
             f"{UPSTASH_URL}/set/xreco_bypass_db",
             headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
             content=json.dumps(data, ensure_ascii=False)
@@ -150,9 +160,8 @@ def is_url_allowed(url: str, data: dict) -> tuple[bool, str]:
 
 
 async def resolve_redirects(url: str) -> str:
-    """แกะลิงก์ครอบชั้นแรก (เช่น delta/codex redirect) เพื่อดึงปลายทางจริง"""
     try:
-        r = await http_client.head(url, timeout=4.0)
+        r = await web_client.head(url, timeout=4.0)
         final_u = str(r.url)
         if final_u.startswith("http"):
             return final_u
@@ -162,12 +171,10 @@ async def resolve_redirects(url: str) -> str:
 
 
 async def run_bypass_engine(raw_url: str) -> dict:
-    """ยิงบายพาสผ่านหลาย Node อัตโนมัติ รองรับ Linkvertise, Loot-Labs, Work.ink, Platoboost, Codex, Delta, Fluxus"""
     t0 = time.perf_counter()
     target_url = await resolve_redirects(raw_url)
     encoded = quote(target_url, safe="")
 
-    # รายชื่อเอนจินบายพาสเรียงตามความเสถียรและอัตราผ่านสูง
     endpoints = [
         ("Solaris-V2", f"https://api.solar-x.top/api/v3/bypass?url={encoded}"),
         ("BypassVip-Core", f"https://api.bypass.vip/bypass?url={encoded}"),
@@ -180,12 +187,11 @@ async def run_bypass_engine(raw_url: str) -> dict:
 
     for node_name, api_endpoint in endpoints:
         try:
-            r = await http_client.get(api_endpoint, timeout=7.5)
+            r = await web_client.get(api_endpoint, timeout=7.5)
             if r.status_code != 200:
                 continue
             js = r.json()
 
-            # ดึงค่าผลลัพธ์รองรับหลายโครงสร้าง JSON ของ API บายพาส
             result_val = (
                 js.get("result")
                 or js.get("key")
@@ -196,13 +202,12 @@ async def run_bypass_engine(raw_url: str) -> dict:
             )
 
             if result_val and isinstance(result_val, str) and len(result_val.strip()) > 2:
-                # ถ้าผลลัพธ์ที่ได้ยังเป็นลิงก์สเต็ปที่ 2 (เช่น Platoboost/Keyrblx 2 ชั้น) ให้ลองบายพาสซ้ำอีก 1 รอบ
                 clean_res = result_val.strip()
                 if clean_res.startswith("http") and clean_res != target_url and any(
                     k in clean_res for k in ["platoboost", "keyrblx", "work.ink", "loot", "linkvertise", "flux.li"]
                 ):
                     try:
-                        r2 = await http_client.get(f"https://api.bypass.vip/bypass?url={quote(clean_res, safe='')}", timeout=5.0)
+                        r2 = await web_client.get(f"https://api.bypass.vip/bypass?url={quote(clean_res, safe='')}", timeout=5.0)
                         if r2.status_code == 200:
                             js2 = r2.json()
                             res2 = js2.get("result") or js2.get("key") or js2.get("destination")
@@ -216,8 +221,7 @@ async def run_bypass_engine(raw_url: str) -> dict:
                     "success": True,
                     "result": clean_res,
                     "node": node_name,
-                    "elapsed": elapsed,
-                    "resolved_url": target_url
+                    "elapsed": elapsed
                 }
 
             if js.get("message") or js.get("error"):
@@ -235,24 +239,31 @@ async def run_bypass_engine(raw_url: str) -> dict:
 
 
 # ==========================================
-# 3. Discord REST Helpers (สำหรับส่ง/ลบ/แก้ข้อความ Auto Bypass)
+# 3. Discord REST Helpers (ใช้ discord_client ที่มี DiscordBot User-Agent)
 # ==========================================
-async def discord_api(method: str, path: str, json_body: dict = None) -> dict:
+async def discord_api(method: str, path: str, json_body: dict = None, token_override: str = None) -> dict:
     url = f"https://discord.com/api/v10{path}"
-    headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
+    tok = (token_override or DISCORD_BOT_TOKEN).strip()
+    headers = {"Authorization": f"Bot {tok}"}
     try:
         if method == "POST":
-            r = await http_client.post(url, headers=headers, json=json_body)
+            r = await discord_client.post(url, headers=headers, json=json_body)
+        elif method == "PUT":
+            r = await discord_client.put(url, headers=headers, json=json_body)
         elif method == "PATCH":
-            r = await http_client.patch(url, headers=headers, json=json_body)
+            r = await discord_client.patch(url, headers=headers, json=json_body)
         elif method == "DELETE":
-            r = await http_client.delete(url, headers=headers)
+            r = await discord_client.delete(url, headers=headers)
             return {"status": r.status_code}
         else:
-            r = await http_client.get(url, headers=headers)
-        return r.json() if r.text else {"status": r.status_code}
+            r = await discord_client.get(url, headers=headers)
+        try:
+            body_data = r.json()
+        except Exception:
+            body_data = r.text
+        return {"status": r.status_code, "data": body_data}
     except Exception as e:
-        return {"error": str(e)}
+        return {"status": 500, "error": str(e)}
 
 
 # ==========================================
@@ -355,8 +366,8 @@ def build_autobypass_guide_panel(channel_id: str, data: dict) -> dict:
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"**📖 วิธีการใช้งาน:**\n"
                 f"1. คัดลอกลิงก์รับคีย์จากตัวรันของคุณ (เช่น Linkvertise, Loot-Labs, Work.ink, Platoboost)\n"
-                f"2. **ส่งลิงก์ลงในห้องนี้ได้เลยทันที** (ไม่ต้องพิมพ์คำสั่ง)\n"
-                f"3. บอทจะลบข้อความลิงก์ของคุณ แสดงสถานะกำลังบายพาส และส่งคีย์พร้อมปุ่มคัดลอกให้ทั้งในคอมและมือถือ\n"
+                f"2. **ส่งลิงก์ลงในห้องนี้ได้เลยทันที** หรือกดปุ่มด้านล่าง\n"
+                f"3. บอทจะลบข้อความลิงก์ แสดงสถานะกำลังบายพาส และส่งคีย์พร้อมปุ่มคัดลอกให้ทั้งในคอมและมือถือ\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"{rule_line}"
             )
@@ -365,7 +376,7 @@ def build_autobypass_guide_panel(channel_id: str, data: dict) -> dict:
         {
             "type": 1,
             "components": [
-                {"type": 2, "style": 3, "label": "⚡ หรือกดปุ่มวางลิงก์ตรงนี้", "custom_id": "bypass:open_modal"}
+                {"type": 2, "style": 3, "label": "⚡ กดวางลิงก์บายพาสตรงนี้", "custom_id": "bypass:open_modal"}
             ]
         }
     ]
@@ -426,13 +437,14 @@ def build_bot_status_panel(data: dict, db_ping_ms: float, api_ping_ms: float, re
 
 
 # ==========================================
-# 5. Endpoints ซิงค์คำสั่ง, Auto-Bypass Webhook & Discord Interactions
+# 5. Endpoints ซิงค์คำสั่ง (รองรับกรอก App ID / Token ใหม่บนหน้าเว็บ)
 # ==========================================
 @app.get("/")
 async def health():
     return {
         "status": "online",
         "service": "Key Bypass Pro Bot",
+        "configured_app_id": DISCORD_APP_ID[:6] + "..." if len(DISCORD_APP_ID) > 6 else "missing",
         "upstash_ok": UPSTASH_URL.startswith("http")
     }
 
@@ -441,44 +453,79 @@ async def health():
 async def sync_panel():
     return """<!DOCTYPE html>
 <html lang="th"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
-<title>Key Bypass Bot Sync</title>
+<title>Key Bypass Bot Sync (Fix 403)</title>
 <style>
+  *{box-sizing:border-box}
   body{background:#0d0f14;color:#f1f5f9;font-family:sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;padding:16px}
-  .card{width:100%;max-width:440px;background:#161922;border:1px solid #2a2f3d;border-radius:16px;padding:24px}
-  h2{color:#22c55e;margin:0 0 12px}
-  button{width:100%;padding:14px;border:none;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;margin-bottom:10px}
+  .card{width:100%;max-width:460px;background:#161922;border:1px solid #2a2f3d;border-radius:16px;padding:24px}
+  h2{color:#22c55e;margin:0 0 8px}
+  p{font-size:13px;color:#94a3b8;margin:0 0 16px;line-height:1.4}
+  label{display:block;font-size:12px;color:#cbd5e1;margin-bottom:6px;font-weight:700}
+  input{width:100%;background:#0d0f14;border:1px solid #334155;color:#fff;padding:12px;border-radius:10px;font-size:14px;margin-bottom:12px;outline:none}
+  input:focus{border-color:#22c55e}
+  button{width:100%;padding:14px;border:none;border-radius:10px;font-size:15px;font-weight:700;cursor:pointer;margin-bottom:10px}
   .btn-sync{background:#22c55e;color:#052e16}
-  .btn-check{background:#3b82f6;color:#fff}
   .btn-reset{background:#ef4444;color:#fff}
-  pre{background:#090b0f;padding:12px;border-radius:10px;font-size:12px;color:#38bdf8;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow-y:auto}
+  .btn-check{background:#3b82f6;color:#fff}
+  pre{background:#090b0f;padding:12px;border-radius:10px;font-size:12px;color:#38bdf8;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow-y:auto;margin-top:8px}
 </style></head><body><div class="card">
-  <h2>⚡ Key Bypass Bot Sync (4 คำสั่ง)</h2>
+  <h2>⚡ Key Bypass Command Sync</h2>
+  <p>หากเปลี่ยนบอทตัวใหม่แล้วขึ้น 403 ให้วาง <b>Application ID</b> และ <b>Bot Token</b> ของบอทตัวใหม่ด้านล่างนี้แล้วกดซิงค์ได้เลย (ถ้าเว้นว่างจะใช้ค่าจาก Vercel)</p>
+  
+  <label>🆔 Discord Application ID (บอทตัวใหม่)</label>
+  <input type="text" id="appId" placeholder="วาง Application ID ที่นี่..." />
+  
+  <label>🔑 Discord Bot Token (บอทตัวใหม่)</label>
+  <input type="password" id="botToken" placeholder="วาง Bot Token ที่นี่..." />
+
   <button class="btn-sync" onclick="run('/register_commands')">🔄 ซิงค์คำสั่งใหม่ทั้งหมด (4 คำสั่ง)</button>
-  <button class="btn-check" onclick="run('/')">📡 เช็คสถานะบอท</button>
   <button class="btn-reset" onclick="run('/reset_commands')">🗑️ ล้างคำสั่งเก่าทั้งหมด (Reset)</button>
-  <pre id="out">กดปุ่มสีเขียวด้านบนเพื่ออัปเดตเป็นระบบบายพาส 4 คำสั่งได้เลย...</pre>
+  <button class="btn-check" onclick="run('/')">📡 เช็คสถานะบอท</button>
+  <pre id="out">พร้อมทำงาน... ใส่ ID/Token ของบอทใหม่แล้วกดปุ่มสีเขียวได้เลย</pre>
 </div><script>
   async function run(path){
     const out=document.getElementById('out');
-    out.textContent='⏳ กำลังทำงาน...';
-    try{const r=await fetch(path);const d=await r.json();out.textContent=JSON.stringify(d,null,2);}
-    catch(e){out.textContent='❌ Error: '+e.message;}
+    const appId=document.getElementById('appId').value.trim();
+    const token=document.getElementById('botToken').value.trim();
+    out.textContent='⏳ กำลังเชื่อมต่อ Discord API...';
+    const qs=new URLSearchParams();
+    if(appId) qs.set('app_id', appId);
+    if(token) qs.set('token', token);
+    const fullUrl = qs.toString() ? `${path}?${qs.toString()}` : path;
+    try{
+      const r=await fetch(fullUrl);
+      const d=await r.json();
+      out.textContent=JSON.stringify(d,null,2);
+    }catch(e){
+      out.textContent='❌ Error: '+e.message;
+    }
   }
 </script></body></html>"""
 
 
 @app.get("/reset_commands")
-async def reset_commands():
-    url = f"https://discord.com/api/v10/applications/{DISCORD_APP_ID}/commands"
-    headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
-    r = await http_client.put(url, headers=headers, json=[])
-    return {"status": r.status_code, "message": "ล้างคำสั่งเก่าทั้งหมดเรียบร้อย", "discord_response": r.json()}
+async def reset_commands(
+    app_id: str = Query(default=""),
+    token: str = Query(default="")
+):
+    target_app = app_id.strip() or DISCORD_APP_ID
+    target_tok = token.strip() or DISCORD_BOT_TOKEN
+    res = await discord_api("PUT", f"/applications/{target_app}/commands", json_body=[], token_override=target_tok)
+    return {
+        "status": res.get("status"),
+        "used_app_id": target_app,
+        "message": "ล้างคำสั่งเก่าทั้งหมดเรียบร้อย" if res.get("status") == 200 else "เกิดข้อผิดพลาด (เช็ค ID และ Token)",
+        "discord_response": res.get("data")
+    }
 
 
 @app.get("/register_commands")
-async def register_commands():
-    url = f"https://discord.com/api/v10/applications/{DISCORD_APP_ID}/commands"
-    headers = {"Authorization": f"Bot {DISCORD_BOT_TOKEN}", "Content-Type": "application/json"}
+async def register_commands(
+    app_id: str = Query(default=""),
+    token: str = Query(default="")
+):
+    target_app = app_id.strip() or DISCORD_APP_ID
+    target_tok = token.strip() or DISCORD_BOT_TOKEN
     commands_payload = [
         {
             "name": "bypass_panel",
@@ -514,13 +561,17 @@ async def register_commands():
             "default_member_permissions": "8"
         }
     ]
-    r = await http_client.put(url, headers=headers, json=commands_payload)
-    return {"status": r.status_code, "registered_count": len(commands_payload), "discord_response": r.json()}
+    res = await discord_api("PUT", f"/applications/{target_app}/commands", json_body=commands_payload, token_override=target_tok)
+    return {
+        "status": res.get("status"),
+        "used_app_id": target_app,
+        "registered_count": len(commands_payload) if res.get("status") == 200 else 0,
+        "discord_response": res.get("data")
+    }
 
 
 @app.post("/auto_bypass_hook")
 async def auto_bypass_hook(request: Request):
-    """Endpoint สำหรับรับข้อความที่พิมพ์ในห้อง Auto Bypass (จาก Discord Webhook Event หรือ Bridge)"""
     body = await request.json()
     channel_id = str(body.get("channel_id", ""))
     message_id = str(body.get("message_id", ""))
@@ -540,11 +591,9 @@ async def auto_bypass_hook(request: Request):
     user_id = str(author.get("id", ""))
     user_mention = f"<@{user_id}>" if user_id else "สมาชิก"
 
-    # 1. ลบข้อความลิงก์ต้นฉบับของลูกค้าทันที
     if message_id:
         await discord_api("DELETE", f"/channels/{channel_id}/messages/{message_id}")
 
-    # 2. เช็กว่าลิงก์ผ่านเงื่อนไขที่กำหนดหรือไม่
     allowed, info_dom = is_url_allowed(url, data)
     if not allowed:
         err_card = wrap_container([{
@@ -558,7 +607,6 @@ async def auto_bypass_hook(request: Request):
         await discord_api("POST", f"/channels/{channel_id}/messages", err_card)
         return {"status": "blocked_domain"}
 
-    # 3. ส่ง Embed สถานะ "กำลังบายพาสให้ รอสักครู่..."
     loading_card = wrap_container([{
         "type": 10,
         "content": (
@@ -568,10 +616,9 @@ async def auto_bypass_hook(request: Request):
             f"⚙️ ระบบกำลังเจาะข้ามโฆษณาและดึงคีย์อัตโนมัติ..."
         )
     }], color_int=16705372, ephemeral=False)
-    sent_msg = await discord_api("POST", f"/channels/{channel_id}/messages", loading_card)
-    sent_msg_id = sent_msg.get("id")
+    sent_res = await discord_api("POST", f"/channels/{channel_id}/messages", loading_card)
+    sent_msg_id = sent_res.get("data", {}).get("id") if isinstance(sent_res.get("data"), dict) else None
 
-    # 4. รันบายพาสจริง
     res = await run_bypass_engine(url)
     data["stats"]["total_bypassed"] = data["stats"].get("total_bypassed", 0) + 1
 
@@ -591,7 +638,6 @@ async def auto_bypass_hook(request: Request):
             )
         }], color_int=15548997, ephemeral=False)
 
-    # 5. แก้ไขข้อความเดิมให้กลายเป็นผลลัพธ์คีย์ที่คัดลอกได้ทันที
     if sent_msg_id:
         await discord_api("PATCH", f"/channels/{channel_id}/messages/{sent_msg_id}", final_card)
     else:
@@ -618,7 +664,6 @@ async def interactions(request: Request):
     body = json.loads(raw_body)
     itype = body.get("type")
 
-    # 1. Discord PING
     if itype == 1:
         return JSONResponse({"type": 1})
 
@@ -628,7 +673,6 @@ async def interactions(request: Request):
     perms = int(body.get("member", {}).get("permissions", "0"))
     is_admin = (user_id in ADMIN_IDS) or ((perms & 0x8) == 0x8)
 
-    # 2. Slash Commands (เหลือ 4 คำสั่งตามสเปก)
     if itype == 2:
         cmd = body["data"]["name"]
         data = await load_data()
@@ -649,17 +693,13 @@ async def interactions(request: Request):
             await save_data(data)
 
             guide_payload = build_autobypass_guide_panel(target_ch, data)
-            # ส่ง Embed วิธีบายพาสเข้าไปในห้องที่กำหนดโดยตรง
             await discord_api("POST", f"/channels/{target_ch}/messages", guide_payload)
 
             return JSONResponse({
                 "type": 4,
                 "data": {
                     "flags": EPHEMERAL,
-                    "content": (
-                        f"✅ ตั้งค่าห้องออโต้บายพาสเป็น <#{target_ch}> และส่งกล่องแนะนำวิธีใช้งานเรียบร้อยแล้ว!\n"
-                        f"*(หมายเหตุ: เนื่องจากบอททำงานแบบ Serverless HTTP ไม่มี Gateway ออนไลน์ 24 ชม. หากต้องการให้บอทอ่านข้อความที่คนพิมพ์วางในห้อง <#{target_ch}> อัตโนมัติ ให้เชื่อม Webhook/Event ส่งมาที่ `POST https://xreco-bot-zxoz.vercel.app/auto_bypass_hook` หรือกดปุ่มวางลิงก์ใน Embed ได้ทันที)*"
-                    )
+                    "content": f"✅ ตั้งค่าห้องออโต้บายพาสเป็น <#{target_ch}> และส่งกล่องแนะนำวิธีใช้งานเรียบร้อยแล้ว!"
                 }
             })
 
@@ -670,14 +710,13 @@ async def interactions(request: Request):
 
             t1 = time.perf_counter()
             try:
-                await http_client.get("https://api.bypass.vip/", timeout=3.0)
+                await web_client.get("https://api.bypass.vip/", timeout=3.0)
             except Exception:
                 pass
             api_ms = (time.perf_counter() - t1) * 1000
 
             return JSONResponse({"type": 4, "data": build_bot_status_panel(data, db_ms, api_ms, 1)})
 
-    # 3. Button Interactions
     if itype == 3:
         cid = body["data"]["custom_id"]
         data = await load_data()
@@ -781,13 +820,12 @@ async def interactions(request: Request):
 
             t1 = time.perf_counter()
             try:
-                await http_client.get("https://api.bypass.vip/", timeout=3.0)
+                await web_client.get("https://api.bypass.vip/", timeout=3.0)
             except Exception:
                 pass
             api_ms = (time.perf_counter() - t1) * 1000
             return JSONResponse({"type": 7, "data": build_bot_status_panel(data, db_ms, api_ms, count)})
 
-    # 4. Modal Submits
     if itype == 5:
         mcid = body["data"]["custom_id"]
         fields = {row["components"][0]["custom_id"]: row["components"][0]["value"].strip() for row in body["data"]["components"]}
@@ -833,7 +871,6 @@ async def interactions(request: Request):
                     }
                 })
 
-            # ตอบกลับ Deferred Ephemeral (Type 5) ทันทีเพื่อไม่ให้ติด Limit 3 วินาทีของ Discord
             interaction_token = body["token"]
             app_id = body["application_id"]
 
@@ -858,7 +895,7 @@ async def interactions(request: Request):
                     }], color_int=15548997, ephemeral=True)
 
                 webhook_edit_url = f"https://discord.com/api/v10/webhooks/{app_id}/{interaction_token}/messages/@original"
-                await http_client.patch(webhook_edit_url, json=payload)
+                await discord_client.patch(webhook_edit_url, json=payload)
 
             asyncio.create_task(background_bypass())
             return JSONResponse({"type": 5, "data": {"flags": EPHEMERAL}})
